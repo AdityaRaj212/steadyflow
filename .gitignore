@@ -1,0 +1,59 @@
+# Local AI assistant files (personal, never committed)
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Build output (Maven / Gradle)
+target/
+build/
+out/
+.gradle/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Java
+*.class
+*.jar
+*.war
+*.ear
+hs_err_pid*
+replay_pid*
+
+# IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+.factorypath
+.apt_generated/
+.springBeans
+.sts4-cache/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+application-local.yml
+application-local.yaml
+application-local.properties
+
+# Logs and local data
+*.log
+logs/
+*.pid
+pgdata/
+
+# Test and load-test output
+test-output/
+k6-results/
+*.hprof
