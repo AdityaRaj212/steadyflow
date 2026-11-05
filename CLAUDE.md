@@ -26,6 +26,20 @@ If a design assumption breaks, stop, say so, and write a new ADR instead of sile
 - Prefer simple, boring technology unless an ADR justifies otherwise.
 - Ask before adding any dependency.
 
+## Design and maintainability
+
+- Apply SOLID where it reduces coupling or makes code easier to test. Do not add abstractions for hypothetical needs; an interface should have a real boundary or a second implementation, including a test double.
+- Keep the workflow engine independent of webhook delivery. The engine must not depend on webhook-specific code or data structures.
+- Keep business logic out of controllers. Keep SQL and persistence details behind repository classes.
+- Inject dependencies through constructors. Do not use field injection or mutable global state.
+- Keep transactions short. Never hold a database transaction open during a network call.
+- Assume every job can run more than once, and make state transitions safe to retry.
+- Do not swallow exceptions. Handle them or propagate them with useful context.
+- Make timeouts, retry limits, lease durations, and similar values configurable. Do not hard-code secrets.
+- Log state transitions and failures with workflow, tenant, and delivery IDs. Never log secrets or webhook signing keys.
+- Change the database schema only through versioned migrations.
+- If a rule conflicts with simplicity, raise the tradeoff instead of adding complexity silently.
+
 ## Documentation and claims
 
 - Never invent benchmark, latency or accuracy numbers. Report only what scripts in this repository measure.

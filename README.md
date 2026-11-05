@@ -21,18 +21,24 @@ Build a workflow engine whose state lives in PostgreSQL, so that work survives p
 - HMAC-signed webhook delivery
 - Per-endpoint circuit breaker
 - Chaos tests
+- A k6 load test for sustained ingest and delivery latency
+- Idempotency keys on event ingestion and workflow start
+- A stable event ID on every delivery, so receivers can deduplicate
+- Delivery log of every attempt
+- Per-tenant API key authentication
+- Workflows defined in Java code as ordered steps
 - A README with measured results (only numbers produced by scripts in this repo)
 
 ### Should
 
-- Durable timers
+- Delayed steps that survive restarts (durable timers)
 - Replay API
-- k6 load tests
+- Advanced k6 scenarios (noisy tenants, slow endpoints)
 
 ### Could
 
-- Sagas
 - Tenant fairness
+- Sagas
 
 ## Non-goals
 
@@ -45,9 +51,12 @@ Build a workflow engine whose state lives in PostgreSQL, so that work survives p
 ## Planned stack
 
 - Java 21
-- Spring Boot
+- Spring Boot 3, Maven multi-module build
 - PostgreSQL
-- k6 (load tests, if the "Should" items are reached)
+- Docker Compose (local runs)
+- JUnit 5 and Testcontainers (tests)
+- k6 (load tests)
+- Micrometer (metrics)
 
 The stack may be refined by ADRs in [docs/adr/](docs/adr/). Further dependencies are added only after discussion and, where significant, an ADR.
 

@@ -1,8 +1,8 @@
 # Requirements
 
-Status: draft for Phase 0 review. Not yet approved.
+Status: draft for Phase 0 review. Answers given on 2026-11-05 are recorded in [section 7](#7-open-questions). Not yet approved.
 
-This document states what steadyflow must do and the properties it must have. It does not describe a design. Where a target value is not yet known it is marked **TBD** and listed under [Open questions](#open-questions); no numeric targets are asserted here.
+This document states what steadyflow must do and the properties it must have. It does not describe a design. Numeric values in section 3 are **starting targets**: what we aim for, not measurements. They will be revised after the first measured load test, and any revision is recorded. Results are reported only from scripts in this repository.
 
 ## 1. Goal
 
@@ -10,7 +10,7 @@ A durable workflow engine whose state is stored in PostgreSQL, plus a multi-tena
 
 ## 2. Functional requirements
 
-Priorities follow the scope in the README: Must / Should / Could.
+Priorities follow the scope in the README: Must / Should / Could. IDs are stable references. F-13 is split into F-13-i (Must) and F-13-ii (Should), and F-16 onward were added after the first draft, so the numbers are not in priority order.
 
 ### Must
 
@@ -19,45 +19,61 @@ Priorities follow the scope in the README: Must / Should / Could.
 | F-1 | Workflows and their state are persisted in PostgreSQL. |
 | F-2 | Workers claim work using `SELECT ... FOR UPDATE SKIP LOCKED`, so concurrent workers do not claim the same item. |
 | F-3 | A claim is a time-limited lease. Workers extend it with heartbeats. If a lease expires without a heartbeat, the work becomes claimable by another worker. |
-| F-4 | Failed work is retried with backoff and jitter. |
+| F-4 | Failed work is retried with backoff and jitter, and each retry’s due time is stored durably. |
 | F-5 | Work that exhausts its retries moves to a dead-letter queue and can be inspected. |
 | F-6 | Webhook deliveries are signed with HMAC so receivers can verify authenticity. |
 | F-7 | Delivery supports multiple tenants, each with its own endpoints and signing secrets. |
 | F-8 | Each destination endpoint has a circuit breaker so a failing endpoint is backed off from. |
 | F-9 | Chaos tests exercise failure scenarios (see section 4). |
 | F-10 | The README reports results only from scripts committed in this repository. |
+| F-13-i | A k6 test measures sustained ingest and delivery latency against the section 3 targets. |
+| F-16 | Event ingestion and workflow start accept a client-supplied idempotency key. A repeated request with the same key creates nothing new and returns the original result. |
+| F-17 | Every event has a stable event ID, sent with every delivery attempt and every replay, so receivers can deduplicate. |
+| F-18 | Every delivery attempt is recorded in a delivery log (time, endpoint, attempt number, HTTP status or error, latency), queryable per event and per endpoint. |
+| F-19 | Tenants authenticate to the API with a per-tenant API key. |
+| F-20 | Workflows are defined in Java code as an ordered list of steps, each with a handler and a retry policy. |
 
 ### Should
 
 | ID | Requirement |
 |----|-------------|
-| F-11 | Durable timers: scheduled work that survives restarts. |
+| F-11 | Workflows can schedule delayed steps that survive restarts. |
 | F-12 | Replay API: re-run a past workflow or delivery on request. |
-| F-13 | k6 load tests. |
+| F-13-ii | k6 scenarios cover noisy tenants, slow endpoints, and other advanced load patterns. |
 
 ### Could
 
 | ID | Requirement |
 |----|-------------|
-| F-14 | Sagas (compensating steps for multi-step workflows). |
-| F-15 | Tenant fairness: one busy tenant cannot starve others. |
+| F-14 | Tenant fairness: one busy tenant cannot starve others. |
+| F-15 | Sagas (compensating steps for multi-step workflows). |
 
 ## 3. Non-functional requirements
 
-Targets are TBD until Phase 0 is approved. Each category lists the concern, not a number.
+Numbers below are starting targets (see the note at the top), sized for a single laptop running the whole system under Docker Compose.
 
-- **Delivery semantics**: the delivery guarantee (expected: at-least-once, which implies receivers may see duplicates) must be stated explicitly and documented, including what identifier receivers can use to deduplicate. TBD, see Q-1.
-- **Scale**: expected tenants, endpoints, throughput and payload size. TBD, see Q-2.
-- **Latency**: acceptable delay between event creation and first delivery attempt. TBD, see Q-3.
-- **Durability**: an accepted event or workflow step must not be lost if a worker or application process crashes. Whether this extends to database failure depends on the deployment and is TBD, see Q-4.
-- **Availability and failure**: a slow or failing endpoint must not block delivery to other endpoints. A crashed worker must not leave work stuck indefinitely.
+- **Delivery semantics**: at-least-once. A receiver may see the same event more than once and deduplicates on the event ID (F-17). Exactly-once delivery to receivers is out of scope. Internal state transitions (steadyflow's own database writes) are applied exactly once, because each is a database transaction. Chaos tests report the number of duplicate deliveries and fail if any accepted event is lost. Every accepted event must end either acknowledged by the receiver or in the dead-letter queue. Retries of an event must reuse its event ID, and an idempotent test receiver must apply each event exactly once.
+- **Scale**:
+  - 10 to 50 tenants, hundreds of endpoints.
+  - Sustained ingest of 200 events/s for 10 minutes.
+  - Maximum accepted payload 256 KB. Load tests use small payloads (about 1 KB) so the database fits on a laptop.
+  - About 1 million delivery-attempt rows per load run.
+- **Latency**:
+  - p99 `POST /events` response time under 100 ms at the target ingest rate.
+  - p95 time from event acceptance to first delivery attempt under 1 s, against a healthy test receiver.
+  - Work held by a crashed worker is claimable again within one lease duration plus one poll interval. This is derived from configuration, so it can be checked exactly.
+  - If delayed steps (F-11) are built, they fire no later than one poll interval plus small slack after their due time, at p99 under normal load.
+- **Durability**: an accepted event or workflow step must not be lost if a worker or application process crashes. A request is acknowledged with 2xx only after it is committed to PostgreSQL. A PostgreSQL restart, including an unclean one, must not lose committed work (this relies on PostgreSQL's default durability settings, which must not be weakened). PostgreSQL failover and high availability are out of scope.
+- **Availability and failure**: a slow or failing endpoint must not block delivery to other endpoints. A crashed worker must not leave work stuck indefinitely. Target: while one endpoint times out on every request, healthy endpoints' p95 delivery latency stays within 1.2× of baseline.
+- **Tenant isolation under load**: a burst from one tenant must not block others indefinitely (Must, S-9). If tenant fairness (F-14) is built, the target is that while one tenant sends 10× the others' rate, a quiet tenant's p95 delivery latency stays within 2× of its solo baseline.
 - **Security**:
-  - Payloads are signed with HMAC using per-endpoint or per-tenant secrets (granularity TBD, see Q-5).
-  - Secrets are not logged and are not stored in the repository.
-  - Tenants cannot read or affect another tenant's data.
-  - Outbound requests to tenant-supplied URLs raise server-side request forgery (SSRF) concerns; the policy is TBD, see Q-6.
-- **Observability**: failures, retries, dead-lettering and circuit breaker state changes must be visible through logs and/or metrics. Specifics TBD.
-- **Testability**: failure behavior is verified by automated tests, including the chaos tests in F-9.
+  - Payloads are signed with HMAC-SHA256 over a timestamp and the body, using a per-endpoint secret. An endpoint may have two active secrets during rotation. The documented receiver check rejects timestamps more than 5 minutes old and compares signatures in constant time.
+  - Secrets are not logged and are not stored in the repository. After creation, a secret is never returned in full.
+  - Tenant API keys are stored hashed.
+  - Tenants cannot read or affect another tenant's data, and tests verify this.
+  - Outbound requests to tenant-supplied URLs (server-side request forgery policy): only `http` and `https` URLs. By default, refuse loopback, private and link-local addresses, checked after DNS resolution, with an explicit allowlist for local development and tests. Do not follow redirects. Enforce connect and read timeouts and a cap on how much of a response body is read.
+- **Observability**: failures, retries, dead-lettering and circuit breaker state changes must be visible through logs and metrics. Metrics (Micrometer) include at least: steps started, completed, failed and retried; dead-letter queue size; age of the oldest runnable item; lease expirations; timer lateness; delivery latency by outcome; circuit breaker state changes. Logs carry workflow, step and event IDs.
+- **Testability**: failure behavior is verified by automated tests, including the chaos tests in F-9. Tests that involve the database run against real PostgreSQL (Testcontainers), not an in-memory substitute.
 - **Maintainability**: significant decisions are recorded as ADRs.
 
 ## 4. Failure scenarios and safety requirements
@@ -72,9 +88,22 @@ The system must be tested against these scenarios. "Expected behavior" is the re
 | S-4 | The destination endpoint returns errors or times out. | Retries with backoff and jitter; after the limit, dead-letter. |
 | S-5 | An endpoint fails persistently. | The circuit breaker opens, avoiding wasted attempts and load on that endpoint, and recovers when the endpoint does. |
 | S-6 | The application restarts mid-workflow. | Workflows resume from persisted state. |
-| S-7 | The database connection is lost temporarily. | Work in flight is not silently dropped; behavior on recovery is defined in the design. |
+| S-7 | The database is temporarily unavailable (connection lost, or PostgreSQL restarted). | Work in flight is not silently dropped. The API returns errors instead of acknowledging work it could not persist. Workers reconnect with backoff and do not crash-loop. Further recovery behavior is defined in the design. |
 | S-8 | A delivery succeeds but the acknowledgement is lost. | The delivery may be repeated; this is the at-least-once trade-off and must be documented. |
-| S-9 | One tenant generates a large burst of events. | Other tenants are not blocked indefinitely (Must: no total starvation; strict fairness is Could F-15). |
+| S-9 | One tenant generates a large burst of events. | Other tenants are not blocked indefinitely (Must: no total starvation; strict fairness is Could F-14). |
+| S-10 | A client retries a request with the same idempotency key. | Exactly one event or workflow is created (F-16). |
+| S-11 | A step fails on every attempt (a "poison" item). | It is dead-lettered after its retry limit and does not delay other work. |
+| S-12 | All workers are down for several minutes. | Accepted work and due retries, and timers if F-11 is built, wait durably and are processed when workers return. Timers fire late, but they fire. |
+
+### Invariants checked by chaos tests
+
+After each scenario, an automated checker verifies:
+
+1. Every accepted workflow reaches a terminal state (completed, compensated or dead-lettered) once the system is healthy again.
+2. No step result is recorded twice, and no late write from a worker that lost its lease is accepted.
+3. Every delivery attempt appears in the delivery log.
+4. Duplicate deliveries are counted and reported (they are permitted under at-least-once).
+5. If sagas (F-15) are built, compensations run only for completed steps, in reverse order.
 
 ## 5. Non-goals
 
@@ -83,18 +112,34 @@ The system must be tested against these scenarios. "Expected behavior" is the re
 - Multi-region deployment.
 - Kafka or other external message brokers.
 - Kubernetes deployment.
+- Exactly-once delivery to receivers (see delivery semantics in section 3).
+- Ordering guarantees: deliveries to an endpoint may arrive in any order.
+- Authentication beyond a per-tenant API key (no users, roles or OAuth).
+- PostgreSQL failover or high availability.
+- Workflow versioning, parallel or branching steps, and child workflows.
+- Production TLS, external secrets management, and data retention or archival jobs.
 
-## 6. Open questions
+## 6. Constraints
 
-| ID | Question |
-|----|----------|
-| Q-1 | Is at-least-once delivery acceptable, with deduplication left to receivers? Is exactly-once explicitly out of scope? |
-| Q-2 | What scale should the design target (tenants, endpoints, events per second, payload size)? Load tests should be sized from this. |
-| Q-3 | What delivery latency is acceptable? |
-| Q-4 | What failure of PostgreSQL itself must be tolerated (none, restart, failover)? |
-| Q-5 | Are HMAC secrets per tenant or per endpoint? How are they rotated? |
-| Q-6 | What is the policy for outbound URLs (scheme restrictions, private address ranges, redirects, response size and timeout limits)? |
-| Q-7 | How do tenants authenticate to the service's API, and is authentication in scope for the first version? |
-| Q-8 | What is a "workflow" in this project: a fixed set of step types, or code-defined steps run by workers? (Not a DSL, per non-goals.) |
-| Q-9 | Is the webhook service a separate deployable from the workflow engine, or one application? |
-| Q-10 | Build tool (Maven or Gradle), and local/CI environment for running PostgreSQL in tests. |
+Fixed by the project owner. Changing one requires the owner's agreement and an ADR.
+
+- Java 21, Spring Boot 3, Maven multi-module build with modules `engine-core`, `engine-worker`, `webhook-service`, `chaos`, `loadtest` and `deploy`.
+- PostgreSQL is the single source of truth. Redis is used only if an ADR shows it is needed.
+- Docker Compose for local runs, JUnit 5 and Testcontainers for tests, k6 for load tests, Micrometer for metrics.
+- Backend only.
+
+## 7. Open questions
+
+| ID | Question | Status |
+|----|----------|--------|
+| Q-1 | Is at-least-once delivery acceptable, with deduplication left to receivers? Is exactly-once explicitly out of scope? | Answered: yes to both. Receivers deduplicate on the event ID (F-17). |
+| Q-2 | What scale should the design target (tenants, endpoints, events per second, payload size)? Load tests should be sized from this. | Answered: starting targets in section 3, revised after the first measured load test. |
+| Q-3 | What delivery latency is acceptable? | Answered: starting targets in section 3. |
+| Q-4 | What failure of PostgreSQL itself must be tolerated (none, restart, failover)? | Answered: restart, including unclean. Failover is out of scope. |
+| Q-5 | Are HMAC secrets per tenant or per endpoint? How are they rotated? | Answered: per endpoint, with two active secrets during rotation. |
+| Q-6 | What is the policy for outbound URLs (scheme restrictions, private address ranges, redirects, response size and timeout limits)? | Answered: the policy in section 3 (security). |
+| Q-7 | How do tenants authenticate to the service's API, and is authentication in scope for the first version? | Answered: per-tenant API key, in scope (F-19). |
+| Q-8 | What is a "workflow" in this project: a fixed set of step types, or code-defined steps run by workers? (Not a DSL, per non-goals.) | Answered: code-defined steps (F-20). |
+| Q-9 | Is the webhook service a separate deployable from the workflow engine, or one application? | Deferred to Phase 1 (design). |
+| Q-10 | Build tool (Maven or Gradle), and local/CI environment for running PostgreSQL in tests. | Answered: Maven; Testcontainers for PostgreSQL. Where load and chaos tests run is Q-11. |
+| Q-11 | Where do load and chaos tests run (laptop, CI, cloud VM), and how are results kept comparable between runs? | Answered: all tests run on the development laptop under Docker Compose. Load runs use a fixed container CPU and memory budget, run k6 outside the containers, record machine, configuration and git commit with each result, and repeat each run to report median and spread. Results describe that machine only. |
