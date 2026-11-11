@@ -1,0 +1,874 @@
+# System design
+
+Status: approved (Phase 1, 2026-11-12). The owner approved decisions D1 to D15 as written here. In Phase 2 each becomes an ADR in [docs/adr/](adr/), and from then on the ADRs are the record: a later change is made by a new ADR, not by editing this section.
+
+This document describes how steadyflow meets [requirements.md](requirements.md). IDs such as F-3 (functional requirement), S-1 (failure scenario) and Q-9 (open question) refer to that document. Decisions are numbered D1 to D15 and summarised in [section 13](#13-decisions-summary). SQL in this document is illustrative and shows the idea; the final statements are written and tested in Phase 3.
+
+## 1. Context
+
+```mermaid
+flowchart LR
+    client["Tenant's system<br/>(sends events, manages endpoints)"]
+    receiver["Tenant's receiver<br/>(HTTP endpoint that gets webhooks)"]
+    subgraph steadyflow
+        api["API role<br/>(webhook-service)"]
+        worker["Worker role<br/>(webhook-service + engine)"]
+        pg[("PostgreSQL<br/>single source of truth")]
+    end
+    client -- "HTTPS + API key" --> api
+    api -- "short transactions" --> pg
+    worker -- "claim / complete" --> pg
+    worker -- "signed POST" --> receiver
+```
+
+A tenant's system calls the steadyflow API to register endpoints and to send events. The API writes everything to PostgreSQL and returns. Workers, which are separate processes, pull work from PostgreSQL, deliver each event to each subscribed endpoint with a signature, and record the outcome. Nothing important lives only in memory: if every steadyflow process is killed, the database still says exactly what has been done and what remains.
+
+## 2. The core idea in plain words
+
+Four ideas carry most of the design. The rest of the document is detail on top of them.
+
+1. **Everything waiting to happen is a row in one `task` table.** A step that should run now, a retry that should run in 30 seconds, a delayed step that should run tomorrow, and a compensation (an undo action, D5): each is a task row with a `run_at` time. Workers repeatedly ask "give me tasks whose `run_at` has passed". One mechanism covers steps, retries, timers and compensations.
+2. **A claimed task becomes invisible until its lease runs out.** Claiming a task moves its `run_at` forward by the lease duration, for example 30 seconds. If the worker finishes, it deletes the task. If the worker dies, nothing happens, and once the 30 seconds pass the task becomes due again and another worker takes it. Crash recovery needs no extra machinery. (Amazon SQS calls this a visibility timeout.)
+3. **Every claim gets a new fencing token, and every write checks it.** A fencing token is a counter that goes up each time a task is claimed. A worker can save results only if the task still carries the token it was given. A worker that froze, lost its lease and then woke up holds an old token, so its writes match zero rows and are discarded (S-2).
+4. **Never hold a transaction open across a network call.** A step runs as: short transaction to claim, then the HTTP call with no transaction open, then a short transaction to record the result. The database is never waiting on a slow receiver, and a small connection pool can serve many deliveries in flight.
+
+All times used for leases and timers come from the database clock (`now()`), never from a worker's clock. Workers can disagree about the time without breaking correctness.
+
+## 3. Components and deployment
+
+### D1. Deployment topology (answers Q-9)
+
+**Problem.** The engine must not depend on webhook code (CLAUDE.md), yet the worker that runs webhook deliveries needs the webhook code. How many deployable programs do we build?
+
+**Options.**
+
+1. **One application with two roles (recommended).** `webhook-service` builds a single runnable jar that contains the engine libraries. A setting such as `steadyflow.roles=api` or `steadyflow.roles=worker` decides what a process does. Docker Compose runs one API container and two or more worker containers from the same image.
+2. **Two applications**: a webhook API app and a webhook worker app. This needs an extra Maven module beyond the fixed list, and the two would share almost all their code.
+3. **Engine as a separate server** that calls webhook code remotely (the Temporal model). This adds a network protocol between engine and handlers, which is far more than this project needs.
+
+**Recommendation: option 1.** The dependency arrow points one way only (webhook → engine). The module list stays as fixed. Separate containers per role still let the chaos suite kill workers without touching the API.
+
+### Modules
+
+```mermaid
+flowchart TB
+    core["engine-core<br/>library: definitions, schema,<br/>repositories, retry, fencing"]
+    workerlib["engine-worker<br/>library: poll loop, executor,<br/>heartbeats, shutdown"]
+    webhook["webhook-service<br/>runnable app: REST API,<br/>delivery step, signing, breaker"]
+    chaos["chaos<br/>JUnit + Testcontainers fault tests,<br/>test receiver"]
+    load["loadtest<br/>k6 scripts + run script"]
+    deploy["deploy<br/>Dockerfile, docker-compose.yml"]
+    workerlib --> core
+    webhook --> core
+    webhook --> workerlib
+    chaos -. "runs container image of" .-> webhook
+    load -. "drives HTTP API of" .-> webhook
+```
+
+| Module | Kind | Responsibility |
+|---|---|---|
+| `engine-core` | Library | Workflow definition API, engine tables and migrations, repositories, claim and fencing SQL, retry policy, saga logic, dead-letter operations. No web code and no webhook knowledge. |
+| `engine-worker` | Library | Worker runtime: poll loop, bounded executor, heartbeats, graceful shutdown, engine metrics. |
+| `webhook-service` | Spring Boot app | Tenants, endpoints, events, deliveries, REST API, the delivery step handler, signing, circuit breaker, outbound URL policy. Runs as API role, worker role, or both. |
+| `chaos` | Test module | Fault-injection tests and the invariant checker. Also holds the test receiver (section 6.6). |
+| `loadtest` | Scripts | k6 scenarios plus a script that records machine info, configuration and git commit with each result. |
+| `deploy` | Files | Dockerfile, Docker Compose file, PostgreSQL settings. |
+
+### Runtime on the laptop
+
+```mermaid
+flowchart LR
+    k6["k6 (on the Mac host)"]
+    subgraph vm ["colima VM / Docker Compose"]
+        api["api x1"]
+        w1["worker x2+"]
+        pg[("postgres")]
+        rx["test-receiver<br/>(test and load runs only)"]
+    end
+    k6 --> api
+    api --> pg
+    w1 --> pg
+    w1 --> rx
+```
+
+k6 runs on the host, outside the Docker VM, so it doesn't compete for the VM's fixed CPU budget (Q-11).
+
+## 4. Data model
+
+Each module owns its tables. The engine's tables know nothing about tenants or webhooks: they carry an opaque `partition_key` (the webhook service puts the tenant ID there) that the engine can use for fairness (F-14) without knowing what it means. Schema changes happen only through versioned migrations (D12).
+
+```mermaid
+erDiagram
+    WORKFLOW_RUN ||--o{ STEP_RUN : has
+    WORKFLOW_RUN ||--o| TASK : "has at most one pending"
+    STEP_RUN ||--o{ STEP_ATTEMPT : has
+    TENANT ||--o{ API_KEY : "authenticates with"
+    TENANT ||--o{ RATE_LIMIT_BUCKET : "is limited by"
+    TENANT ||--o{ ENDPOINT : owns
+    ENDPOINT ||--o{ ENDPOINT_SECRET : "signs with"
+    ENDPOINT ||--o| ENDPOINT_CIRCUIT : "has state"
+    TENANT ||--o{ EVENT : sends
+    EVENT ||--o{ DELIVERY : "fans out to"
+    ENDPOINT ||--o{ DELIVERY : receives
+    DELIVERY ||--o{ DELIVERY_ATTEMPT : logs
+    DELIVERY }o--|| WORKFLOW_RUN : "executed by"
+
+    WORKFLOW_RUN {
+        uuid id PK
+        text workflow_type
+        text idempotency_key "unique with workflow_type"
+        text partition_key
+        jsonb input
+        text status
+        int current_step
+        timestamptz created_at
+    }
+    STEP_RUN {
+        uuid workflow_id PK
+        int step_index PK
+        text status
+        jsonb output
+        text last_error
+    }
+    TASK {
+        bigint id PK
+        uuid workflow_id FK
+        int step_index
+        text kind "EXECUTE or COMPENSATE"
+        text partition_key
+        timestamptz run_at "indexed"
+        bigint lease_token "fencing token"
+        text lease_owner
+        int attempt
+    }
+    STEP_ATTEMPT {
+        bigint id PK
+        uuid workflow_id
+        int step_index
+        int attempt
+        text worker_id
+        text outcome
+        timestamptz started_at
+        timestamptz finished_at
+    }
+    TENANT {
+        uuid id PK
+        text name
+        text status "ACTIVE or SUSPENDED"
+        int rate_limit_override "null uses the default"
+    }
+    API_KEY {
+        uuid id PK
+        uuid tenant_id FK
+        text key_id "unique, the public part"
+        bytea secret_hash
+        timestamptz expires_at
+        timestamptz revoked_at
+        timestamptz last_used_at
+    }
+    RATE_LIMIT_BUCKET {
+        uuid tenant_id PK
+        text limit_name PK "ingest or management"
+        float tokens
+        timestamptz updated_at
+    }
+    ENDPOINT {
+        uuid id PK
+        uuid tenant_id FK
+        text url
+        text event_types "array"
+        boolean enabled
+    }
+    ENDPOINT_SECRET {
+        uuid id PK
+        uuid endpoint_id FK
+        bytea secret
+        text secret_format "PLAINTEXT now, AES_GCM_V1 later"
+        timestamptz expires_at "null while current"
+    }
+    ENDPOINT_CIRCUIT {
+        uuid endpoint_id PK
+        text state
+        int consecutive_failures
+        timestamptz open_until
+        bigint probe_token
+    }
+    EVENT {
+        uuid id PK "the stable event ID"
+        uuid tenant_id FK
+        text event_type
+        bytea payload "exact bytes received"
+        text idempotency_key "unique with tenant_id"
+        bytea request_hash
+        timestamptz created_at
+    }
+    DELIVERY {
+        uuid id PK
+        uuid event_id FK
+        uuid endpoint_id FK
+        uuid tenant_id
+        uuid workflow_id FK
+        text status
+        uuid replay_of "null unless a replay"
+    }
+    DELIVERY_ATTEMPT {
+        bigint id PK
+        uuid delivery_id FK
+        int attempt_no
+        timestamptz started_at
+        int duration_ms
+        int http_status
+        text error
+        text response_snippet "truncated"
+    }
+```
+
+Notes on the less obvious columns:
+
+- **`task` is the hot table.** Rows are inserted when work becomes pending and deleted when it finishes, so the table stays as small as the backlog. History lives in `step_run` and `step_attempt`, which only grow. Keeping the queue separate from the history keeps the claim query fast. Constant inserts and deletes create dead rows that PostgreSQL's autovacuum must clean up; whether its defaults keep up is something we measure under load rather than assume.
+- **`event.payload` is `bytea`, not `jsonb`.** `jsonb` reorders keys and drops whitespace. We must send the receiver exactly the bytes the tenant sent, and sign exactly those bytes, so we store them untouched.
+- **`event.request_hash`** detects a client reusing an idempotency key with a different body (section 6.2).
+- **`delivery.status`** is a copy of the delivery workflow's status. It is written in the same transaction as the engine's state change (the completion hook in section 5.1), so the two cannot disagree, and webhook queries never read engine tables directly.
+- **`step_attempt` and `delivery_attempt` rows are written when an attempt starts**, then updated when it finishes. If a worker dies mid-attempt, the row remains with no outcome. That is the honest record: the attempt happened, and its result is unknown (S-8). A Defer (section 5.1) is not an attempt and writes no attempt row, so an endpoint whose circuit stays open for a day doesn't create a row every open period. History per step is therefore bounded by `max_attempts`, and history over time is bounded by retention (D14).
+- **`event.event_type`** is a label the tenant gives each event to say what happened, such as `invoice.paid` or `user.created`. Each endpoint lists the types it wants (`endpoint.event_types`) or `*` for all, and ingest fans an event out only to endpoints subscribed to its type. Types are free-form but validated (lowercase letters, digits, `.`, `_` and `-`, up to 64 characters). A per-tenant catalogue of allowed types and prefix wildcards such as `invoice.*` are possible later, not planned.
+- **`delivery.workflow_id` is a soft reference, not a foreign key.** A foreign key from webhook tables into engine tables would couple the two modules' schemas and make each module's retention job (D14) depend on the other's delete order.
+
+## 5. Engine
+
+### 5.1 Defining a workflow (F-20)
+
+A workflow type is a name plus an ordered list of steps, registered in Java code at startup. Each step has:
+
+- a **handler**: code that receives the workflow input and earlier steps' outputs, and returns a result;
+- a **retry policy** (D3) and an **execution timeout** (an attempt that runs longer is stopped and treated as Retry);
+- optionally a **compensation** handler (sagas, D5) and a **delay** before it runs (F-11, D4).
+
+A handler's result tells the engine what to do next:
+
+| Result | Meaning | What the engine does |
+|---|---|---|
+| Completed(output) | The step succeeded. | Save the output, then create the next step's task, or mark the workflow completed. |
+| Retry(error) | Transient failure, such as a timeout. | If attempts remain, set `run_at` to now plus a backoff. Otherwise treat as Fail. |
+| Fail(error) | Permanent failure, such as an HTTP 400. | No more attempts: compensate (if the workflow has compensations) or dead-letter. |
+| Defer(until) | "Not now, and not a failure." Used when an endpoint's circuit is open. | Set `run_at` to `until`. The attempt is not counted and no attempt row is written. |
+
+An exception thrown by a handler counts as Retry, unless its type is marked non-retryable.
+
+A handler can also attach a **completion hook**: a callback that the engine runs inside its own result-recording transaction, and that is told what the engine decided (completed, retry scheduled, or dead-lettered). This is how the webhook service updates its own tables atomically with the engine's state change without the engine knowing about those tables. It is also how a step makes its own database writes exactly once: they commit if and only if the step's result commits.
+
+The engine gives each step a stable **idempotency key** derived from workflow ID and step index. It is the same on every retry, so a step that calls an external system can pass it along and let that system drop repeats.
+
+### 5.2 Task lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Due: inserted (run_at = now, or later if delayed)
+    Due --> Leased: claimed, token + 1, run_at = now + lease
+    Leased --> Leased: heartbeat, run_at = now + lease
+    Leased --> Due: lease expired (worker crashed or stalled)
+    Leased --> Due: Retry, run_at = now + backoff
+    Leased --> Due: Defer, run_at = until
+    Leased --> [*]: Completed or Fail, row deleted
+```
+
+"Due" and "Leased" are not stored states. Both are the same row, and the only difference is whether `run_at` has passed. That is what keeps the claim query to a single indexed condition.
+
+### D2. Claiming work: leases, heartbeats and fencing (F-2, F-3, S-1 to S-3)
+
+**Problem.** Several workers poll the same table. Each due task must go to exactly one of them at a time. If that worker dies, the task must return. If the worker only *looks* dead and comes back, its late result must be rejected.
+
+**Recommended mechanism.**
+
+Claim, as one short transaction:
+
+```sql
+UPDATE task t
+SET    lease_token = t.lease_token + 1,
+       lease_owner = :worker_id,
+       run_at      = now() + :lease_duration,
+       attempt     = t.attempt + 1
+FROM  (SELECT id
+       FROM   task
+       WHERE  run_at <= now()
+       ORDER  BY run_at
+       LIMIT  :free_slots
+       FOR UPDATE SKIP LOCKED) due
+WHERE  t.id = due.id
+RETURNING t.id, t.workflow_id, t.step_index, t.kind, t.attempt, t.lease_token;
+```
+
+`FOR UPDATE` locks the selected rows until the transaction commits. `SKIP LOCKED` tells another worker running the same query at the same moment to skip rows already locked instead of waiting for them. Two workers therefore never claim the same row, and neither blocks the other (S-3). The lock lasts only for this short transaction. After commit, it is the moved `run_at` (the lease) that keeps the task away from other workers.
+
+**Why both `run_at` and `SKIP LOCKED`?** They protect different moments. `run_at` hides a task *after* the claim commits. The row lock protects the claim *itself*: when workers A and B run the claim at the same instant, neither has committed yet, so both still see task 42 as due.
+
+| Claim written with | What happens when A and B race for task 42 |
+|---|---|
+| No row lock | Both update row 42 and both believe they own it. Fencing rejects one at completion, but only after both have sent the HTTP request, so under load nearly every race becomes a duplicate delivery. |
+| `FOR UPDATE` | B waits for A to commit, sees 42 is no longer due and drops it. Correct, but workers queue behind each other. |
+| `FOR UPDATE SKIP LOCKED` | B skips 42 at once and takes 43. Correct and no waiting. |
+
+Compare-and-set without locks (`UPDATE ... WHERE id = :id AND lease_token = :seen`) is also correct, but busy workers all pick the same oldest rows and most of their updates fail, wasting round trips.
+
+**Why heartbeats?** They let the lease stay short while a step runs long. Without them the lease must be longer than the slowest step, or a healthy worker loses its task mid-step, and then crash recovery takes as long as the slowest step. With them the lease can stay at about 30 s: a worker running a ten-minute step keeps extending it, and a dead worker's tasks come back about 30 s after its last heartbeat. A failed heartbeat (zero rows) also tells the worker early that it has lost the task. Heartbeating every lease/3 tolerates two missed heartbeats (a GC pause or a database blip) before the lease expires. Webhook deliveries alone would not need heartbeats, because their HTTP timeout is shorter than the lease; heartbeats are what make the engine work for long steps in general (F-3). A heartbeat proves the process is alive, not that the step is making progress, which is why each step also has an execution timeout (section 5.1).
+
+Heartbeat, every lease/3 for each task in flight (batched into one statement per worker):
+
+```sql
+UPDATE task SET run_at = now() + :lease_duration
+WHERE  id = :id AND lease_token = :token;
+```
+
+Zero rows updated means the lease was lost. The worker stops treating the task as its own and records nothing.
+
+Recording a result is fenced the same way. For example, on success:
+
+```sql
+DELETE FROM task WHERE id = :id AND lease_token = :token;
+-- zero rows: another worker owns this task now, so roll back and discard the result
+```
+
+followed, in the same transaction, by saving the step output, creating the next task (or completing the workflow) and running the completion hook.
+
+**Options considered.**
+
+1. **`SKIP LOCKED` claim + lease in `run_at` + heartbeat + fencing token (recommended).** Uses only PostgreSQL. Crash recovery is automatic and costs nothing extra. Stale writers are rejected by a plain `WHERE` clause.
+2. **Hold the row lock for the whole step.** `SELECT ... FOR UPDATE`, run the step, commit. Simple, and a crash releases the lock. Rejected: it keeps a transaction and a connection open during the HTTP call, which breaks idea 4, caps concurrency at the pool size, and long transactions get in the way of autovacuum.
+3. **PostgreSQL advisory locks.** Rejected for the same reason: the lock belongs to a database session, so each task in flight pins a connection.
+4. **A single dispatcher process that assigns work.** Rejected: it becomes a single point of failure and needs leader election.
+5. **`LISTEN/NOTIFY` instead of polling.** Not a replacement, because notifications are not stored, so one sent while a worker is down is lost. It could later be added *on top of* polling to cut idle latency. Not planned now.
+6. **Redis or a broker.** Out of scope, and it would split the source of truth.
+
+**Consequences.** Recovery time after a crash is at most one lease duration plus one poll interval, which can be stated exactly from configuration. A shorter lease means faster recovery, but a long GC pause or slow network is more likely to expire a healthy worker's lease and cause a duplicate run. Every claim counts as an attempt, so a step that crashes its worker every time still reaches the retry limit and gets dead-lettered instead of looping forever (S-11).
+
+### 5.3 Executing a step: two short transactions
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant DB as PostgreSQL
+    participant R as Receiver
+    W->>DB: T1 claim (UPDATE ... SKIP LOCKED), commit
+    W->>DB: T2 insert attempt row (outcome unknown), commit
+    W->>R: HTTP POST (no transaction open)
+    R-->>W: 2xx / error / timeout
+    W->>DB: T3 fenced DELETE task + save result + completion hook, commit
+    Note over W,DB: if T3 matches zero rows, the lease was lost and everything rolls back
+```
+
+Workers run each step on a Java 21 **virtual thread**. Virtual threads are lightweight threads managed by the JVM rather than the operating system, so thousands can sit waiting on network calls cheaply. A per-worker limit (`max_in_flight`) bounds the work, and the claim asks only for as many tasks as there are free slots. Because no transaction is open during the HTTP call, the database connection pool can stay small. See D13 for the alternatives.
+
+When idle, a worker backs off its polling (for example from a short interval up to a configured maximum) to avoid hammering the database. It returns to the short interval as soon as a claim returns work. Timer precision and pickup latency are bounded by the maximum poll interval, which is a configuration value.
+
+**Graceful shutdown (S-6).** On SIGTERM a worker stops claiming. It lets in-flight steps finish within a grace period, then returns any unfinished tasks by setting `run_at = now()` (fenced) without counting the attempt, and exits.
+
+**Database outage (S-7).** Claim, heartbeat and completion errors are caught. The worker backs off and retries without crashing. A result that cannot be recorded is retried until the lease would have expired, then abandoned. If another worker repeats the step, that is the at-least-once duplicate case (S-8), and fencing stops the repeat from corrupting state. The API returns an error (503) instead of 2xx when it cannot commit.
+
+### D3. Retry and backoff policy (F-4, S-4)
+
+**Problem.** After a failure, when should we try again, and when should we stop?
+
+**Recommendation: capped exponential backoff with full jitter.** Before attempt n the delay is a random value between 0 and `min(cap, base × 2^n)`. Exponential backoff gives a struggling receiver more and more breathing room. **Jitter** (the randomness) spreads out retries that would otherwise fire at the same instant, for example when an endpoint recovers and thousands of deliveries that failed together all retry together. "Full" jitter picks anywhere from 0 to the cap. AWS's "Exponential Backoff and Jitter" article compared the variants. It found equal jitter the worst, and called the choice between full and decorrelated jitter "less clear", with full jitter doing less work but taking slightly longer. We pick full jitter because it is the simpler of the two to explain and test.
+
+`base`, `cap` and `max_attempts` are per-step settings with configured defaults. Chaos tests use small values so they finish quickly.
+
+The retry's due time is the task's `run_at`, so it is stored durably and survives restarts (F-4).
+
+**Webhook classification.**
+
+| Outcome | Classified as |
+|---|---|
+| Connection error, timeout, HTTP 408, 429, 5xx | Retry |
+| Other 4xx | Fail (dead-letter now. The tenant can fix the endpoint and use replay) |
+| 2xx | Completed |
+| Redirect (3xx) | Fail. We don't follow redirects (section 6.5) |
+
+**Options considered.** Fixed delay (simple, but hammers a struggling receiver); exponential without jitter (synchronised retry storms); equal jitter (the article's worst performer); decorrelated jitter (comparable to full jitter, but each delay depends on the previous one, which is harder to explain and test); honouring `Retry-After` headers on 429 and 503 (useful, but deferred; it is first on the cut line).
+
+### 5.4 Dead-letter queue and requeue (F-5)
+
+When a step fails permanently and there is nothing to compensate, the workflow becomes `DEAD_LETTERED` and its task is deleted. The dead-letter queue is not a separate table: it is the set of workflows in that status. The engine offers list, inspect (all steps and attempts) and requeue. Requeue sets the workflow back to `RUNNING` and inserts a fresh task for the failed step with its attempt count reset. Tenants reach this through the webhook API (section 6.1).
+
+### 5.5 Workflow states
+
+```mermaid
+stateDiagram-v2
+    [*] --> RUNNING
+    RUNNING --> COMPLETED: last step completed
+    RUNNING --> DEAD_LETTERED: permanent failure, nothing to compensate
+    RUNNING --> COMPENSATING: permanent failure, compensations exist
+    COMPENSATING --> COMPENSATED: all compensations completed
+    COMPENSATING --> DEAD_LETTERED: a compensation exhausted its retries
+    DEAD_LETTERED --> RUNNING: requeue (resumes forward)
+    DEAD_LETTERED --> COMPENSATING: requeue (resumes compensation)
+    COMPLETED --> [*]
+    COMPENSATED --> [*]
+```
+
+### D4. Delayed steps (F-11, Should)
+
+**Problem.** "Run step 3 two hours after step 2" must work even if every process restarts in between.
+
+**Recommendation: a delayed step is just a task with a future `run_at`.** When step 2 completes, the completion transaction inserts step 3's task with `run_at = now() + delay`. Because it uses the same table, index and claim query, there is no separate scheduler to build, test or crash. The timer fires at most one maximum poll interval after its due time when workers are up. If workers are down, it fires late but it fires (S-12).
+
+**Options considered.** A separate timer table plus a scheduler that moves due timers into the queue (two places to keep consistent; only worth it if the queue lived somewhere else); an in-memory scheduler (lost on crash, which fails the requirement); the `pg_cron` extension (needs an extension that the stock PostgreSQL image may not include, and is built for periodic jobs rather than one timer per workflow).
+
+### D5. Sagas: compensation model (F-15, Could)
+
+**Problem.** A workflow books a hotel, then a flight, then charges a card. The charge fails permanently. There is no transaction spanning three external systems, so the earlier steps must be undone explicitly.
+
+**Recommendation: orchestrated, sequential, reverse-order compensation.** On a permanent failure of step k, the workflow moves to `COMPENSATING`. The engine creates a COMPENSATE task for the most recent completed step that has a compensation. When that finishes, it creates one for the next earlier step, and so on. When none remain, the workflow is `COMPENSATED`. Compensations use the same task mechanism, retries and fencing. A compensation that exhausts its retries dead-letters the workflow, because a half-undone saga needs a human. Requeue resumes compensation from where it stopped.
+
+The failed step k itself is not compensated, because it didn't complete (invariant 5 in requirements). Since execution is at-least-once, step k may have partly happened, so handlers must be safe to repeat and compensations must tolerate "nothing to undo".
+
+**Options considered.** Choreography (each service listens for events and undoes its own work; there is no central coordinator, which is the opposite of what an engine provides); compensating in parallel (faster, but loses the reverse-order guarantee); also compensating the failed step (impossible to define in general, so it is left to the handler's own idempotency).
+
+The webhook service has no natural saga. Sagas are shown with an example workflow in the engine's tests, using fake services, which is enough to demonstrate and defend the mechanism.
+
+## 6. Webhook service
+
+### 6.1 API surface
+
+All routes are under `/v1`, scoped to the calling tenant. Another tenant's resource returns 404, not 403, so an ID's existence isn't leaked.
+
+| Method and path | Purpose | Req. |
+|---|---|---|
+| `POST /v1/endpoints` | Create endpoint. The response includes the signing secret once. | F-7 |
+| `GET/PATCH/DELETE /v1/endpoints/{id}` | Read, update (URL, event types, enabled), delete | F-7 |
+| `POST /v1/endpoints/{id}/secrets/rotate` | New secret. The old one stays valid for a grace period | security |
+| `POST /v1/events` | Ingest an event. `Idempotency-Key` header required. Returns 202 with event ID | F-16 |
+| `GET /v1/events/{id}` and `/v1/events/{id}/deliveries` | Event and its delivery statuses | F-18 |
+| `GET /v1/deliveries?endpoint_id&status&from&to` | Query deliveries, including dead-lettered ones | F-5, F-18 |
+| `GET /v1/deliveries/{id}/attempts` | Delivery log for one delivery | F-18 |
+| `POST /v1/deliveries/{id}/requeue` | Requeue a dead-lettered delivery | F-5 |
+| `POST /v1/deliveries/{id}/replay` | Re-deliver, same event ID | F-12 |
+| `POST /v1/endpoints/{id}/replay` | Replay failed deliveries in a time range | F-12 |
+
+Tenant API-key management (F-19):
+
+| Method and path | Purpose |
+|---|---|
+| `POST /v1/api-keys` | Create a key, optionally with an expiry. The full key is returned once |
+| `GET /v1/api-keys` | List keys: ID, created, expires, last used. Never the secret |
+| `DELETE /v1/api-keys/{id}` | Revoke a key. It stops working on the next request |
+
+Operator API (F-22), under `/admin/v1` and authenticated with the operator key:
+
+| Method and path | Purpose |
+|---|---|
+| `POST /admin/v1/tenants` | Create a tenant and return its first API key |
+| `PATCH /admin/v1/tenants/{id}` | Suspend or reactivate, change the rate-limit override |
+| `GET /admin/v1/tenants` | List tenants |
+
+### D6. Authentication and tenant provisioning (F-19, F-22)
+
+**Tenant keys.** Keys look like `sf_<key id>_<secret>` and are sent as `Authorization: Bearer <key>`. The `api_key` table stores the key ID and a SHA-256 hash of the secret part. To authenticate, we look up the key ID, reject it if revoked, expired or its tenant is suspended, hash the presented secret, and compare in constant time (`MessageDigest.isEqual`). A constant-time comparison takes the same time whether the first byte or the last byte differs, so an attacker can't learn the key byte by byte from response times.
+
+A plain fast hash is enough here because the secret is 32 random bytes from `SecureRandom`, not a human password. Slow password hashes like bcrypt exist to make guessing low-entropy passwords expensive, and there is nothing to guess here.
+
+A tenant can hold several keys, which is what makes rotation safe: create a new key, move clients to it, revoke the old one. `last_used_at` is updated at most once a minute per key (remembered in memory), so authentication doesn't add a database write to every request.
+
+**Operator key.** The operator key is supplied through configuration (an environment variable holding its SHA-256 hash, so the plaintext key isn't stored anywhere on the server) and is compared the same way. It only reaches `/admin/v1` routes, and tenant keys never do. This is how tenants are onboarded without a UI.
+
+**Self-service signup (F-24, Could)** would add users, password hashing (a new dependency), login sessions and email verification (an external email provider). It is designed only if we get to it.
+
+Implemented as one servlet filter. **Rejected:** Spring Security, a large dependency for header checks; a plaintext key in the database, which leaks every key if the database leaks; a seed script as the only way to create tenants, which isn't usable for a real operator.
+
+### D7. Idempotency and the outbox (F-16, F-17, S-10)
+
+**Problem.** Clients retry requests. Workers repeat steps. The network loses acknowledgements. Each layer needs its own answer to "what if this happens twice?"
+
+**Recommendation: one answer per layer.**
+
+| Layer | What could repeat | Protection |
+|---|---|---|
+| Ingest API | Client resends `POST /v1/events` | Unique `(tenant_id, idempotency_key)`. A repeat returns the original event (same ID, 202). The same key with a different body returns 409, detected via `request_hash` |
+| Engine start | Webhook service starts the same delivery workflow twice | Unique `(workflow_type, idempotency_key)`, key = `delivery:<event_id>:<endpoint_id>` |
+| State transitions | A stalled worker reports late | Fencing token (D2) |
+| steadyflow's own effects | A handler's DB writes | Completion hook, which commits with the result (section 5.1) |
+| Receiver | Same webhook sent twice (S-8) | At-least-once by design. The stable event ID in the `webhook-id` header lets the receiver deduplicate (F-17) |
+
+**The outbox, and why we don't need a separate one.** The outbox pattern solves this: "I updated my database and must also send a message; if I crash between the two, one happens without the other." The fix is to write the message into an outbox table *in the same transaction* as the update, and have a relay process send it later. In steadyflow the engine's queue is a table *in the same database*, so ingest writes the event, its deliveries, their workflow rows and their first tasks in **one transaction**. The `task` table *is* the outbox, and the workers *are* the relay. A separate outbox table and relay would only be needed if the queue lived in another system, such as Kafka, which is a non-goal.
+
+**Rejected:** "dual write" (commit the event, then enqueue separately), which loses work if the process dies in between.
+
+### 6.2 Ingest flow
+
+```mermaid
+sequenceDiagram
+    participant C as Tenant client
+    participant A as API role
+    participant DB as PostgreSQL
+    C->>A: POST /v1/events (Idempotency-Key, body)
+    A->>A: auth, size check (max 256 KB)
+    A->>DB: BEGIN
+    A->>DB: INSERT event ... ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+    alt key already used
+        A->>DB: SELECT existing event, compare request_hash
+        A->>DB: ROLLBACK
+        A-->>C: 202 original event ID (or 409 if body differs)
+    else new event
+        A->>DB: SELECT enabled endpoints subscribed to event_type
+        A->>DB: INSERT delivery, workflow_run, first task per endpoint
+        A->>DB: COMMIT
+        A-->>C: 202 event ID
+    end
+```
+
+Before the transaction starts, the request passes the tenant's rate limit (D15); a limited request gets 429 and never touches the database. The 202 is sent only after the commit (durability). Fan-out happens inside the ingest transaction: it's simplest, it means "accepted" includes "scheduled", and endpoints per tenant are few at our scale. If measurement shows fan-out pushing ingest latency past target, the alternative is to accept the event with a single "fan-out" task and create deliveries asynchronously. That trades a little first-delivery latency for faster ingest.
+
+### 6.3 The delivery step
+
+A delivery is a one-step workflow, `webhook.delivery`, with input `{delivery_id}` and `partition_key = tenant_id`. The step:
+
+1. Loads the delivery, event, endpoint and current secrets (read only).
+2. Checks the endpoint's circuit and bulkhead (D10). If either says no, it returns Defer.
+3. Inserts a `delivery_attempt` row with no outcome yet, in a short transaction (so a crash still leaves a trace).
+4. Checks the destination against the outbound URL policy (section 6.5), signs (D8) and sends the POST with connect and request timeouts. No transaction is open during this step.
+5. Classifies the response (D3) and returns the result. Its completion hook updates the attempt row, `delivery.status` and the circuit state, inside the engine's fenced transaction.
+
+### D8. Signing and replay protection (F-6, F-17)
+
+**Problem.** The receiver must be able to check that a request came from steadyflow, wasn't modified, and isn't an old request that an attacker captured and resent.
+
+**Recommendation: follow the [Standard Webhooks](https://www.standardwebhooks.com/) header scheme.**
+
+- `webhook-id`: the event ID, the same for every attempt and replay.
+- `webhook-timestamp`: Unix seconds at send time.
+- `webhook-signature`: `v1,<base64 HMAC-SHA256 of "id.timestamp.body">`.
+
+During secret rotation we sign with both current secrets and send both signatures, space-separated, so receivers accept either. The exact format will be checked against the spec text before it goes into the ADR.
+
+**How it protects.** HMAC proves the sender knows the secret and the body wasn't changed. Including the timestamp in what is signed means an attacker can't change the timestamp, so the receiver can reject anything older than 5 minutes. Including the ID means the receiver can drop repeats within that window. A replay sends a *new* timestamp and signature but the *same* ID, so a receiver that already processed the event still deduplicates it.
+
+**Options considered.**
+- A custom scheme, such as Stripe-style `t=...,v1=...`. It works equally well, but a published spec is easier to defend and receivers can use existing verification libraries.
+- Asymmetric signatures (Ed25519): receivers hold only a public key, which is nicer, but requirements specify HMAC and it adds key-management work.
+- Signing only the body: allows replaying old requests, so rejected.
+
+### D9. Storing signing secrets
+
+**Problem.** Unlike API keys, signing secrets can't be hashed: we need the original to compute HMACs.
+
+**Options.**
+1. **Store plaintext in PostgreSQL, documented as a known limitation (recommended for v1).** Anyone with database access can read the secrets. External secrets management is a non-goal.
+2. **Encrypt with AES-GCM (JDK built-in) using a master key from an environment variable.** A database dump alone is useless. Cost: master-key handling and rotation, and more code on the delivery path.
+
+**Decided by the owner (2026-11-12): option 1 now, option 2 if time permits.** To keep that later move small and backward compatible, each secret row carries a `secret_format` column from the start (`PLAINTEXT`). Moving to encryption then means: new secrets are written as `AES_GCM_V1`, the code that reads secrets handles both formats, and a one-off job re-encrypts the old rows. Nothing has to change at once, and receivers see no difference. The limitation is written up in the README and the ADR.
+
+### D10. Circuit breaker and bulkhead (F-8, S-5)
+
+**Problem.** An endpoint that is down, or that hangs until timeout, wastes worker capacity and delays deliveries to healthy endpoints.
+
+**Circuit breaker (recommended design).** One `endpoint_circuit` row per endpoint, shared by all workers:
+
+```mermaid
+stateDiagram-v2
+    [*] --> CLOSED
+    CLOSED --> OPEN: N consecutive failures
+    OPEN --> HALF_OPEN: open_until passed, one worker wins the probe
+    HALF_OPEN --> CLOSED: probe succeeded
+    HALF_OPEN --> OPEN: probe failed, open longer (doubling, capped)
+```
+
+- *Closed*: deliver normally. *Open*: don't call the endpoint, and Defer deliveries to `open_until` plus jitter. The attempt is not counted, so a long outage doesn't burn through retries. *Half-open*: let exactly one trial request through.
+- Exactly one worker gets the probe: it claims it with a conditional `UPDATE ... WHERE state = 'OPEN' AND open_until <= now()` that bumps `probe_token`, and only one worker's update matches.
+- Failures are timeouts, connection errors, 5xx and 429. Other 4xx mean the endpoint is up, so they don't count.
+- **Avoiding a hot row**: successes write only when `consecutive_failures > 0`, so a healthy endpoint's circuit row is almost never written.
+
+**Bulkhead.** A circuit opens only after N failures. Until then, a hanging endpoint could still tie up every worker slot for a full timeout each. A bulkhead (named after the walls that stop one flooded compartment from sinking a ship) caps in-flight requests *per endpoint per worker* (in memory, configurable). Excess deliveries are deferred briefly without counting an attempt. One bad endpoint can occupy at most that many slots per worker.
+
+**Options considered.**
+1. **Shared state in PostgreSQL, hand-written (recommended).** Consistent across workers, survives restarts, queryable for an API or metrics. It is only a few dozen lines of state machine.
+2. **In-memory breaker per worker, e.g. Resilience4j.** No database writes, but each worker learns about the failure separately (N workers mean N times the failed calls and N probes), the state is lost on restart, and it's another dependency.
+3. **Redis.** Out of scope.
+
+**Known cost.** While a circuit is open, its deferred tasks are claimed, deferred and claimed again roughly once per open period. With a large backlog for one dead endpoint, that is wasted claim work. If load tests show this matters, the fix is to let the claim query skip tasks whose gate is closed: a generic "gate key" on tasks, which the engine can support without knowing what an endpoint is. Not built unless measured.
+
+### 6.4 Replay (F-12)
+
+- **Single delivery**: creates a new `delivery` row (`replay_of` = original) and a new delivery workflow keyed by the replay request. The event ID is unchanged.
+- **Range replay** (endpoint, time range, status filter): selects matching deliveries and creates replays in batches, each in its own transaction. This is first on the cut line; single replay stays.
+- **Requeue** (section 5.4) differs from replay: it resumes the same dead-lettered workflow, while replay starts a new delivery.
+
+### D11. Tenant fairness (S-9 Must, F-14 Could)
+
+**Problem.** Tenant A sends a burst of 100,000 events. Tenant B sends one. With plain oldest-first claiming, B's event waits behind all of A's.
+
+**What the Must already gets for free.** Oldest-first ordering by `run_at` can't *starve* anyone. B's task has a fixed `run_at`, every new task has a later one, so B's task only moves forward and is eventually claimed. That satisfies S-9 (no indefinite blocking). It doesn't stop B from waiting a long time, which is what F-14 asks for.
+
+**Recommendation for F-14: claim per partition, round-robin.** Keep a small `partition` table (one row per `partition_key`, added when a workflow starts) with a `last_served_at` column. The claim query visits partitions in least-recently-served order and takes at most a few due tasks from each:
+
+```sql
+SELECT t.id
+FROM  (SELECT key FROM partition ORDER BY last_served_at LIMIT :partitions) p
+CROSS JOIN LATERAL (
+       SELECT id FROM task
+       WHERE  partition_key = p.key AND run_at <= now()
+       ORDER  BY run_at
+       LIMIT  :per_partition
+       FOR UPDATE SKIP LOCKED) t;
+```
+
+With an index on `(partition_key, run_at)`, each probe is a short index lookup. The cost grows with the number of tenants (at most about 50), not with the size of the backlog. Whether PostgreSQL accepts `FOR UPDATE SKIP LOCKED` inside a `LATERAL` subquery, and how it performs, will be verified with a test before this becomes an ADR.
+
+**Options considered.** A separate worker pool per tenant (doesn't scale to 50 tenants, and capacity sits idle); grouping or window clauses in the claim query (PostgreSQL doesn't allow row-locking clauses with `GROUP BY`, `HAVING` or `WINDOW`, or wherever result rows can't be traced to single table rows); weighted fair queuing (more than this project needs).
+
+**At thousands of tenants this approach breaks down.** Each claim still probes only `:partitions` tenants, but most tenants are idle at any moment, so round-robin over all of them wastes most probes, and updating `last_served_at` on every claim causes write contention. The design that scales is a **ready-tenant queue**: a table holding one row per tenant that currently has due work, with a `ready_at` time. A worker claims a tenant row with `SKIP LOCKED`, takes up to K of its tasks, then moves the tenant to the back of the line. Idle tenants aren't in the line, so cost follows the number of *active* tenants, not the total. The price is keeping that table accurate on every task insert, with a busy tenant's row becoming a contention point. This is documented, not built, because the approved scale is 10 to 50 tenants.
+
+**Rate limiting reduces how much fairness has to do.** With per-tenant ingest limits (D15), no tenant can build an unbounded backlog, so plain oldest-first claiming already gives *bounded* unfairness: the most a quiet tenant waits behind is what the other tenants' limits allow. Oldest-first plus rate limits covers the Must. Round-robin (or the ready-tenant queue at larger scale) is the F-14 Could.
+
+### 6.5 Outbound URL policy (SSRF)
+
+**SSRF** (server-side request forgery) is when an attacker registers an "endpoint" such as `http://169.254.169.254/` or `http://localhost:5432/`, getting our server to make requests into our own network. The policy:
+
+- Only `http` and `https` URLs.
+- Resolve the hostname and reject the address if it is loopback, private, link-local or unspecified. This covers IPv4 private ranges, IPv6 unique-local addresses (`fc00::/7`, which `InetAddress.isSiteLocalAddress` does not cover, so we check it explicitly) and carrier-grade NAT (`100.64.0.0/10`).
+- Check when the endpoint is saved, and again before each send (DNS can change).
+- Don't follow redirects (the JDK HTTP client's default is never to follow them; to verify). Cap how much of the response body is read.
+- An allowlist setting lets local development and tests reach the test receiver on the Docker network.
+
+**Known limitation.** A gap remains between our DNS check and the HTTP client's own lookup, so a hostile DNS server could return a safe address to the check and a private one to the client (DNS rebinding). Closing it means connecting to the checked IP directly, which the JDK client makes awkward. This is documented as a limitation in v1. Spring Boot 4.1's release notes mention an `InetAddressFilter` that can block outgoing requests to unwanted addresses; whether it applies to the client we build, and whether it checks the address actually connected to, is checked in Phase 2 because it could close this gap.
+
+### D15. Rate limiting (F-21, S-13)
+
+**What is limited.** Per tenant: `POST /v1/events` and the management API, each with its own limit. Per client address: failed authentication, checked before the key is looked up, to slow down key guessing and noisy misconfigured clients. A limited request gets 429 with `Retry-After`.
+
+**Algorithm: token bucket (proposed).** Each tenant has a bucket that refills at R tokens per second up to a capacity B. Each request takes one token, and an empty bucket means 429. B allows short bursts, R caps the sustained rate, and the bucket is a few numbers per tenant. The alternatives: a fixed window counter (simple, but allows twice the limit around a window boundary); a sliding window log (exact, but stores every request time); leaky bucket (smooths output rather than limiting input, which is the wrong tool for an API).
+
+**Where the bucket state lives (Q-12, decided 2026-11-12).** steadyflow runs one API instance today, but the owner wants limits that stay correct if the API is later scaled to several instances. That rules out in-memory buckets for tenant limits, because with K instances each would allow the full limit.
+
+- **Tenant limits: one PostgreSQL row per tenant and limit** (`rate_limit_bucket`). A single atomic statement refills the bucket for the time elapsed since its last update, using the database clock, and takes a token only if one is available:
+
+  ```sql
+  INSERT INTO rate_limit_bucket AS b (tenant_id, limit_name, tokens, updated_at)
+  VALUES (:tenant, :limit, :burst - 1, now())
+  ON CONFLICT (tenant_id, limit_name) DO UPDATE
+  SET    tokens     = LEAST(:burst, b.tokens + :rate * EXTRACT(EPOCH FROM now() - b.updated_at)) - 1,
+         updated_at = now()
+  WHERE  LEAST(:burst, b.tokens + :rate * EXTRACT(EPOCH FROM now() - b.updated_at)) >= 1
+  RETURNING b.tokens;
+  -- no row returned: the bucket is empty, answer 429
+  ```
+
+  It runs as its own short statement before the ingest transaction, so the row lock is held for one statement, not for the whole ingest. Every API instance shares the same rows, so limits stay exact however many instances run. If PostgreSQL is down, ingest is down anyway, so this adds no new failure mode. `Retry-After` is computed from the configured refill rate.
+- **Failed-authentication limit per client address: in memory**, in a bounded map that forgets old entries. Putting attacker-chosen keys (addresses) into PostgreSQL would let an attacker drive database writes, and this throttle exists to slow guessing, so being approximate across instances is acceptable.
+
+**Options considered.**
+1. **In memory per API instance**: fastest and simplest, but wrong with several instances. Kept only for the failed-authentication limit.
+2. **PostgreSQL row per tenant (chosen)**: exact across instances, no new infrastructure. The cost is one extra write per request, and all of one busy tenant's requests take turns on its row. The noisy-tenant load test measures whether that row becomes a bottleneck.
+3. **PostgreSQL with token leasing**: each instance takes a batch of tokens and spends them locally, cutting writes by the batch size at the price of more code and slight under-admission. This is the first step if option 2's contention is measured to matter.
+4. **Redis with a Lua token-bucket script**: the common industry choice, fast and exact. Rejected for now: a new container, a client dependency and a new failure mode (allow or block requests when Redis is down) cost about half a day to a day, and option 2 already meets the multi-instance need. Rate-limit counters are throwaway data, so Redis would not conflict with "PostgreSQL is the single source of truth". A new ADR can adopt it if measurement shows the need.
+5. **Reverse proxy limits (nginx)**: no knowledge of tenants or per-tenant overrides. Rejected.
+
+The limiter sits behind a small `RateLimiter` interface. Tests need a fake with a controllable clock, and option 3 or 4 can later replace the implementation without touching callers.
+
+### 6.6 Test receiver
+
+A small HTTP server written on the JDK's built-in `com.sun.net.httpserver` (no dependency), in the `chaos` module and packaged as its own container image. It verifies signatures, records every request (event ID, time, attempt), deduplicates on event ID, and can be told to fail, hang or rate-limit per endpoint path. The chaos invariant checker and load tests read its records.
+
+### D14. Retention: a scheduled clean-up (F-23)
+
+**Problem.** History tables only grow. We need to delete old terminal data on a schedule, and a schedule in a system with several worker processes raises a question that a single-server cron job doesn't: *who* runs it, and what stops every worker from running it at once?
+
+**Recommendation: a cron-style trigger that starts an engine workflow, made exactly-once per period by an idempotency key.**
+
+1. Every worker has a lightweight timer (Spring's built-in scheduling, no new dependency) that fires every `retention.interval`, say hourly.
+2. On each tick, the worker asks the database for the current period (`date_trunc('hour', now())`, using the database clock) and starts the workflow `system.retention` with idempotency key `retention:<period>`.
+3. The unique idempotency key means only the first worker's start creates a workflow. The others' starts return the existing one, so exactly one clean-up runs per period however many workers tick.
+4. The clean-up then runs as an ordinary workflow, getting leases, retries, crash recovery and history for free. It deletes in batches of a few thousand rows, each batch in its own short transaction, and heartbeats between batches.
+5. Deleting is idempotent (running it twice deletes nothing extra), so a crash mid-run is harmless: the retried step continues from what is left.
+
+Each module cleans its own tables. The engine deletes terminal workflows, steps and attempts older than `retention.completed`, and dead-lettered ones after `retention.dead_lettered`. The webhook service registers its own clean-up the same way, for events, deliveries and attempts. This is why `delivery.workflow_id` is not a foreign key (section 4). The ability to start a workflow on a recurring schedule becomes a small, generic engine feature that knows nothing about what the workflow does.
+
+**Consequences.** An idempotency key is remembered only as long as its event is kept, and replay works only inside the retention window. Both are documented in the API. Deletes create dead rows for autovacuum, the same concern as the `task` table, and are measured, not assumed.
+
+**Options considered.**
+- Spring `@Scheduled` on every worker with no coordination: every worker runs the clean-up at once. It's harmless because deletes are idempotent, but it's wasteful and leaves no record.
+- `@Scheduled` plus a PostgreSQL advisory lock so that only one worker runs it: works, but a crash mid-run waits for the next tick, and there's no history.
+- The ShedLock library: does the same coordination, as an extra dependency.
+- OS cron or the `pg_cron` extension: outside the application and not in the stock image.
+- Time-partitioned tables, dropping whole old partitions: much cheaper deletes at large scale, but partition management and composite keys add complexity. This is the next step if measured delete cost becomes a problem.
+
+## 7. More flows
+
+### Crash recovery (S-1)
+
+```mermaid
+sequenceDiagram
+    participant W1 as Worker 1
+    participant DB as PostgreSQL
+    participant W2 as Worker 2
+    W1->>DB: claim task 42 (token 7, run_at = now + 30s)
+    Note over W1: killed with SIGKILL mid-step
+    Note over DB: 30 s pass, task 42 is due again
+    W2->>DB: claim task 42 (token 8, attempt + 1)
+    W2->>DB: fenced complete (token 8), commit
+```
+
+### Stalled worker is fenced (S-2)
+
+```mermaid
+sequenceDiagram
+    participant W1 as Worker 1
+    participant DB as PostgreSQL
+    participant W2 as Worker 2
+    W1->>DB: claim task 42 (token 7)
+    Note over W1: frozen (docker pause), heartbeats stop
+    W2->>DB: lease expired, claim task 42 (token 8)
+    W2->>DB: fenced complete with token 8, succeeds
+    Note over W1: resumes
+    W1->>DB: fenced complete with token 7
+    DB-->>W1: 0 rows, rolled back, result discarded
+```
+
+If worker 1 had already sent the HTTP request, the receiver gets the event twice with the same `webhook-id`. That is allowed (S-8), and the chaos suite counts it.
+
+### Circuit opens (S-5)
+
+```mermaid
+sequenceDiagram
+    participant W as Workers
+    participant DB as PostgreSQL
+    participant E as Failing endpoint
+    W->>E: deliveries time out (attempts 1..N)
+    W->>DB: completion hook sets circuit OPEN until T after N failures
+    W->>DB: other deliveries to E: Defer to T + jitter (attempts not counted)
+    Note over W,E: deliveries to healthy endpoints carry on
+    W->>DB: at T one worker wins the probe (conditional UPDATE)
+    W->>E: probe
+    E-->>W: 200
+    W->>DB: completion hook sets circuit CLOSED, deferred deliveries proceed
+```
+
+## 8. Failure modes
+
+| Scenario | Mechanism | Verified by |
+|---|---|---|
+| S-1 worker crash | Lease in `run_at` expires, task due again | Chaos: `docker kill` a worker mid-run |
+| S-2 stalled worker | Fencing token on every write | Chaos: `docker pause` past the lease, then unpause |
+| S-3 claim race | `FOR UPDATE SKIP LOCKED` | Integration test: many concurrent claimers, assert no task claimed twice |
+| S-4 endpoint errors | D3 backoff with jitter, then dead-letter | Integration test with test receiver failure modes |
+| S-5 persistent failure | D10 shared circuit breaker + bulkhead | Chaos/integration: one endpoint failing, check healthy endpoints' latency |
+| S-6 app restart | All state in PostgreSQL, graceful shutdown returns tasks | Chaos: restart all containers mid-run |
+| S-7 DB unavailable | Workers back off and retry, API returns 503, fencing on recovery | Chaos: stop or kill PostgreSQL mid-run |
+| S-8 lost acknowledgement | At-least-once, stable `webhook-id` | Chaos: invariant checker counts duplicates at the receiver |
+| S-9 tenant burst | Oldest-first (no starvation). F-14 round-robin if built | k6 noisy-tenant scenario (F-13-ii) |
+| S-10 client retry | Unique idempotency keys | Integration test |
+| S-11 poison step | Attempts count every claim, so it dead-letters | Integration test: always-crashing handler |
+| S-12 all workers down | Tasks and timers wait in the table | Chaos: stop all workers for minutes, then restart |
+| S-13 tenant over its rate limit | D15 token bucket per tenant | Integration test plus a k6 scenario: one tenant over its limit gets 429s while another tenant's requests succeed |
+
+After every chaos scenario, the invariant checker in the `chaos` module checks the invariants in requirements section 4 against the database and the receiver's records. It prints PASS or FAIL per invariant and the duplicate count.
+
+**Chaos mechanics.** Tests start PostgreSQL, worker containers built from the app image, and the test receiver on one Docker network using Testcontainers. Faults are injected through Docker: kill (SIGKILL), pause (freezes the process), and stop or start PostgreSQL. Workers reach PostgreSQL by network alias, so a restart doesn't change the address they use. The exact Testcontainers calls for kill and pause will be confirmed against its documentation in Phase 2. **Rejected:** shell scripts around `docker compose`, because checking invariants in bash is fragile, and JUnit gives readable PASS/FAIL reports.
+
+## 9. Observability
+
+Metrics are recorded with Micrometer and exposed through Spring Boot Actuator. Proposed names:
+
+| Metric | Type | Why |
+|---|---|---|
+| `steadyflow.tasks.claimed`, `.completed`, `.retried`, `.deferred`, `.dead_lettered` | counters | Throughput and failure rates |
+| `steadyflow.tasks.lease_lost` | counter | Crash recoveries and fenced stale writes |
+| `steadyflow.queue.oldest_due_age` | gauge | Backlog lag. The best single signal that workers are falling behind |
+| `steadyflow.dlq.size` | gauge | Work needing a human |
+| `steadyflow.timer.lateness` | timer | Delayed-step precision (F-11) |
+| `steadyflow.delivery.duration` (tag: outcome) | timer | HTTP latency by result |
+| `steadyflow.circuit.transitions` (tags: from, to) | counter | Breaker behaviour |
+| `steadyflow.ratelimit.rejected` (tag: limit) | counter | How often, and on which limit, requests are limited |
+| `steadyflow.retention.deleted` (tag: table) | counter | Clean-up is running and keeping up |
+
+Gauges that need a query (oldest due age, DLQ size) are refreshed by one periodic query rather than computed on each scrape. Logs record each state transition with workflow, step, tenant and delivery IDs, and never secrets or signing keys.
+
+**Load-test latency is measured from the database, not the receiver.** "Ingest to first attempt" is `delivery_attempt.started_at − event.created_at`. Both are set by the database clock, so clock differences between the Mac host and the Docker VM can't skew it. A script in `loadtest` runs the queries after each run and writes the results next to the k6 output.
+
+## 10. Configuration
+
+Every limit and duration is a setting with a default (CLAUDE.md). Defaults are chosen in Phase 3 and tuned from measurements, not asserted here.
+
+| Setting | Controls |
+|---|---|
+| `lease_duration`, `heartbeat_interval` | Crash-recovery time versus false lease expiry |
+| `poll_interval_min`, `poll_interval_max` | Pickup latency and timer precision versus idle database load |
+| `max_in_flight` | Per-worker concurrency |
+| `retry.base`, `retry.cap`, `retry.max_attempts` | Default retry policy (overridable per step) |
+| `http.connect_timeout`, `http.request_timeout`, `http.max_response_bytes` | Outbound delivery |
+| `circuit.failure_threshold`, `circuit.open_base`, `circuit.open_cap` | Breaker behaviour |
+| `bulkhead.per_endpoint` | In-flight cap per endpoint per worker |
+| `ingest.max_payload_bytes` | 256 KB per requirements |
+| `outbound.allowlist` | Addresses exempt from the SSRF policy (dev and test only) |
+| `step.execution_timeout` | Default per-step time limit (overridable per step) |
+| `retention.interval`, `retention.completed`, `retention.dead_lettered`, `retention.batch_size` | Clean-up schedule, windows and batch size |
+| `ratelimit.ingest`, `ratelimit.management`, `ratelimit.auth_failures` | Default bucket rate and burst for each limit; tenants can have overrides |
+| `operator.key_hash` | SHA-256 of the operator key (F-22) |
+| `shutdown.grace_period`, `db.pool_size` | Shutdown and connection pool |
+
+## 11. Testing approach
+
+The detailed per-milestone test plan comes in Phase 2 (`docs/plan.md`). The layers:
+
+- **Unit tests**: pure logic with no I/O: backoff calculation, response classification, signature generation, circuit state transitions, SSRF address checks.
+- **Integration tests** (JUnit 5 + Testcontainers PostgreSQL): claim races, fencing, retries, dead-letter and requeue, delayed steps, sagas, idempotent ingest, tenant isolation (tenant A can't see tenant B), delivery against the test receiver.
+- **Chaos tests**: section 8.
+- **Load tests**: k6 baseline (F-13-i) first, advanced scenarios (F-13-ii) later, run as described in requirements Q-11. The advanced scenarios include a run with about 1,000 mostly idle tenants, which measures whether the claim path slows down as the number of tenants grows.
+
+## 12. Technology choices and proposed dependencies
+
+### D12. Database access and migrations
+
+**Recommendation: plain SQL through Spring's JDBC support, with Flyway for migrations.** The core of this system is a handful of precise SQL statements (`SKIP LOCKED` claims, fenced deletes, `ON CONFLICT` inserts). Writing them directly makes them visible, reviewable and easy to explain. Spring JDBC also lets the engine join the caller's transaction, which ingest needs (section 6.2). Flyway applies versioned SQL migration files in order at startup, and each module ships its own migrations.
+
+**Rejected:**
+- JPA/Hibernate: it hides the SQL that matters most, and dirty checking and caching make "exactly which statement ran" harder to reason about.
+- jOOQ: type-safe, but adds a dependency and code generation for about a dozen queries.
+- Liquibase: equivalent to Flyway, but plain SQL files are simpler to read.
+
+### D13. Concurrency and HTTP client
+
+**Recommendation: Java 21 virtual threads for step execution, and the JDK's `java.net.http.HttpClient` for delivery.** Each delivery mostly waits on the network. Virtual threads make waiting cheap without callback-style async code, and the JDK client supports connect and request timeouts with no extra dependency.
+
+One caution to verify in Phase 2: on Java 21, a virtual thread that blocks inside a `synchronized` block holds on to its OS carrier thread ("pinning"). JDK 24 removed this (JEP 491), but we are on 21. JDBC and HTTP calls don't happen inside our own `synchronized` blocks, but we need to check whether the PostgreSQL JDBC driver version we choose still uses `synchronized` internally.
+
+**Rejected:**
+- A fixed platform-thread pool: works, but each waiting delivery costs a full OS thread, so concurrency is capped low.
+- Reactive WebClient/WebFlux: a different programming model and a heavier stack for no gain here.
+- Apache or OkHttp clients: more dependencies for features we don't need.
+
+### Proposed dependencies
+
+Proposed here, not added. Each is approved in Phase 2, with versions checked against official documentation then. Spring Boot 4.x is now the target (requirements section 6). Its official 4.0 migration guide renames and splits several starters, and the names below follow it.
+
+| Dependency | Why | Notes |
+|---|---|---|
+| `spring-boot-starter-webmvc` (Tomcat 11, Jackson 3) | REST API, JSON | Replaces `spring-boot-starter-web`, now deprecated. Jackson 3 uses `tools.jackson` packages, so Jackson 2 examples don't apply directly |
+| `spring-boot-starter-jdbc` (HikariCP) | SQL access and connection pool | D12 |
+| PostgreSQL JDBC driver | Database driver | Check pinning behaviour (D13) |
+| `spring-boot-starter-flyway` | Versioned migrations | D12. Boot 4 needs this starter to auto-configure Flyway; Flyway's PostgreSQL module also needs checking |
+| `spring-boot-starter-actuator` | Health and metrics endpoints | Exposes Micrometer (fixed stack) |
+| Spring Boot test starter, Testcontainers 2.x (PostgreSQL) | Tests | Boot 4 manages Testcontainers 2.0. The release notes don't name the JUnit version Boot manages; checked in Phase 2 against the fixed "JUnit 5" |
+
+**Not used:** JPA, Spring Security, Resilience4j, Redis, any message broker, any third-party HTTP client. Optional later and separately approved: a Prometheus registry plus Prometheus and Grafana containers for viewing metrics, and Awaitility for async test assertions (hand-written polling helpers work too).
+
+## 13. Decisions summary
+
+| # | Decision | Recommendation | Status |
+|---|---|---|---|
+| D1 | Deployment topology (Q-9) | One app, API and worker roles, separate containers | Approved |
+| D2 | Claiming work | `SKIP LOCKED` + lease in `run_at` + heartbeat + fencing token | Approved |
+| D3 | Retry and backoff | Capped exponential, full jitter, per-step policy | Approved |
+| D4 | Delayed steps | Future `run_at` in the same task table | Approved |
+| D5 | Sagas | Orchestrated, sequential, reverse order | Approved |
+| D6 | Authentication and provisioning | Hashed multi-key API keys, operator API, servlet filter | Approved |
+| D7 | Idempotency and outbox | Unique keys per layer. The task table is the outbox | Approved |
+| D8 | Signing and replay protection | Standard Webhooks headers, HMAC-SHA256, 5-minute window | Approved |
+| D9 | Signing secret storage | Plaintext with `secret_format` column, AES-GCM later | Approved |
+| D10 | Circuit breaker | Shared PostgreSQL state + per-worker bulkhead | Approved |
+| D11 | Tenant fairness | Oldest-first for the Must, LATERAL round-robin if F-14 is built | Approved |
+| D12 | Database access, migrations | Plain SQL via Spring JDBC, Flyway | Approved |
+| D13 | Concurrency, HTTP client | Virtual threads, JDK HttpClient | Approved |
+| D14 | Retention | Per-period trigger starts an engine workflow, idempotent per period, batched deletes | Approved |
+| D15 | Rate limiting | Token bucket. Tenant limits in PostgreSQL, failed-auth limit in memory | Approved |
+
+## 14. Open questions
+
+None. Answered on 2026-11-12: Spring Boot moves to 4.x; rate limiting is in scope, with tenant limits in PostgreSQL (D15); signing secrets are plaintext for now (D9); load tests use 2 endpoints per event; tenants are provisioned by an operator API, with self-service signup as a Could (D6); a 1,000-tenant measurement is added to the advanced load scenarios. Items marked "to verify" in this document are checked in Phase 2, and the results are recorded in the ADRs.

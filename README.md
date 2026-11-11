@@ -25,7 +25,10 @@ Build a workflow engine whose state lives in PostgreSQL, so that work survives p
 - Idempotency keys on event ingestion and workflow start
 - A stable event ID on every delivery, so receivers can deduplicate
 - Delivery log of every attempt
-- Per-tenant API key authentication
+- API key authentication with key lifecycle (create, list, revoke, expiry)
+- Operator API to create and suspend tenants
+- Per-tenant rate limiting
+- Scheduled retention clean-up of old history
 - Workflows defined in Java code as ordered steps
 - A README with measured results (only numbers produced by scripts in this repo)
 
@@ -39,6 +42,7 @@ Build a workflow engine whose state lives in PostgreSQL, so that work survives p
 
 - Tenant fairness
 - Sagas
+- Self-service signup
 
 ## Non-goals
 
@@ -51,7 +55,7 @@ Build a workflow engine whose state lives in PostgreSQL, so that work survives p
 ## Planned stack
 
 - Java 21
-- Spring Boot 3, Maven multi-module build
+- Spring Boot 4.x, Maven multi-module build
 - PostgreSQL
 - Docker Compose (local runs)
 - JUnit 5 and Testcontainers (tests)
@@ -62,15 +66,17 @@ The stack may be refined by ADRs in [docs/adr/](docs/adr/). Further dependencies
 
 ## Roadmap
 
-- [ ] Phase 0: Requirements ([docs/requirements.md](docs/requirements.md), draft)
-- [ ] Phase 1: System design (`docs/design.md`)
-- [ ] Phase 2: ADRs and plan (`docs/adr/`, `docs/plan.md`)
+- [x] Phase 0: Requirements ([docs/requirements.md](docs/requirements.md))
+- [x] Phase 1: System design ([docs/design.md](docs/design.md))
+- [ ] Phase 2: ADRs and plan ([docs/adr/](docs/adr/), [docs/plan.md](docs/plan.md), draft)
 - [ ] Phase 3: Build, one milestone at a time
 
 ## Documentation
 
 - [Requirements](docs/requirements.md)
-- [Architecture decision records](docs/adr/)
+- [System design](docs/design.md)
+- [Architecture decision records](docs/adr/) (0002 to 0019 proposed)
+- [Build plan](docs/plan.md) (draft)
 
 ## License
 

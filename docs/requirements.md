@@ -1,6 +1,6 @@
 # Requirements
 
-Status: draft for Phase 0 review. Answers given on 2026-11-05 are recorded in [section 7](#7-open-questions). Not yet approved.
+Status: approved (Phase 0, 2026-11-05), amended during Phase 1 review on 2026-11-12 (see [section 8](#8-change-log)). Answers to the open questions are recorded in [section 7](#7-open-questions).
 
 This document states what steadyflow must do and the properties it must have. It does not describe a design. Numeric values in section 3 are **starting targets**: what we aim for, not measurements. They will be revised after the first measured load test, and any revision is recorded. Results are reported only from scripts in this repository.
 
@@ -27,11 +27,14 @@ Priorities follow the scope in the README: Must / Should / Could. IDs are stable
 | F-9 | Chaos tests exercise failure scenarios (see section 4). |
 | F-10 | The README reports results only from scripts committed in this repository. |
 | F-13-i | A k6 test measures sustained ingest and delivery latency against the section 3 targets. |
-| F-16 | Event ingestion and workflow start accept a client-supplied idempotency key. A repeated request with the same key creates nothing new and returns the original result. |
+| F-16 | Event ingestion and workflow start accept a client-supplied idempotency key. A repeated request with the same key creates nothing new and returns the original result. Keys are remembered for the retention window (F-23). |
 | F-17 | Every event has a stable event ID, sent with every delivery attempt and every replay, so receivers can deduplicate. |
 | F-18 | Every delivery attempt is recorded in a delivery log (time, endpoint, attempt number, HTTP status or error, latency), queryable per event and per endpoint. |
-| F-19 | Tenants authenticate to the API with a per-tenant API key. |
+| F-19 | Tenants authenticate to the API with API keys. A tenant can hold several keys and can create, list and revoke them; a key can have an expiry, and its last use is recorded. |
 | F-20 | Workflows are defined in Java code as an ordered list of steps, each with a handler and a retry policy. |
+| F-21 | Requests are rate limited: per tenant on event ingestion and on the management API, and per client address on failed authentication. A limited request gets HTTP 429 with a `Retry-After` header. Limits are configurable, with per-tenant overrides. |
+| F-22 | An operator API, protected by an operator key supplied through configuration, creates and suspends tenants and issues a tenant's first API key. A suspended tenant's requests are rejected. |
+| F-23 | A scheduled job deletes terminal workflow history, events, deliveries and attempts older than a configurable retention window. Dead-lettered work has its own, longer window. |
 
 ### Should
 
@@ -39,7 +42,7 @@ Priorities follow the scope in the README: Must / Should / Could. IDs are stable
 |----|-------------|
 | F-11 | Workflows can schedule delayed steps that survive restarts. |
 | F-12 | Replay API: re-run a past workflow or delivery on request. |
-| F-13-ii | k6 scenarios cover noisy tenants, slow endpoints, and other advanced load patterns. |
+| F-13-ii | k6 scenarios cover noisy tenants, slow endpoints, and other advanced load patterns, including a run with about 1,000 mostly idle tenants. |
 
 ### Could
 
@@ -47,6 +50,7 @@ Priorities follow the scope in the README: Must / Should / Could. IDs are stable
 |----|-------------|
 | F-14 | Tenant fairness: one busy tenant cannot starve others. |
 | F-15 | Sagas (compensating steps for multi-step workflows). |
+| F-24 | Self-service signup: a person creates a tenant with an email and password, and manages API keys after logging in. |
 
 ## 3. Non-functional requirements
 
@@ -54,8 +58,8 @@ Numbers below are starting targets (see the note at the top), sized for a single
 
 - **Delivery semantics**: at-least-once. A receiver may see the same event more than once and deduplicates on the event ID (F-17). Exactly-once delivery to receivers is out of scope. Internal state transitions (steadyflow's own database writes) are applied exactly once, because each is a database transaction. Chaos tests report the number of duplicate deliveries and fail if any accepted event is lost. Every accepted event must end either acknowledged by the receiver or in the dead-letter queue. Retries of an event must reuse its event ID, and an idempotent test receiver must apply each event exactly once.
 - **Scale**:
-  - 10 to 50 tenants, hundreds of endpoints.
-  - Sustained ingest of 200 events/s for 10 minutes.
+  - 10 to 50 tenants, hundreds of endpoints. This is sized for one laptop. What would change at thousands of tenants is described in the design, not built.
+  - Sustained ingest of 200 events/s for 10 minutes. Load tests subscribe 2 endpoints to each event, so this is about 400 deliveries/s.
   - Maximum accepted payload 256 KB. Load tests use small payloads (about 1 KB) so the database fits on a laptop.
   - About 1 million delivery-attempt rows per load run.
 - **Latency**:
@@ -69,7 +73,8 @@ Numbers below are starting targets (see the note at the top), sized for a single
 - **Security**:
   - Payloads are signed with HMAC-SHA256 over a timestamp and the body, using a per-endpoint secret. An endpoint may have two active secrets during rotation. The documented receiver check rejects timestamps more than 5 minutes old and compares signatures in constant time.
   - Secrets are not logged and are not stored in the repository. After creation, a secret is never returned in full.
-  - Tenant API keys are stored hashed.
+  - Tenant API keys and the operator key are stored or compared as hashes, never in plaintext. A revoked or expired key is rejected immediately.
+  - Rate limits (F-21) protect the service from one tenant's traffic and slow down repeated failed authentication.
   - Tenants cannot read or affect another tenant's data, and tests verify this.
   - Outbound requests to tenant-supplied URLs (server-side request forgery policy): only `http` and `https` URLs. By default, refuse loopback, private and link-local addresses, checked after DNS resolution, with an explicit allowlist for local development and tests. Do not follow redirects. Enforce connect and read timeouts and a cap on how much of a response body is read.
 - **Observability**: failures, retries, dead-lettering and circuit breaker state changes must be visible through logs and metrics. Metrics (Micrometer) include at least: steps started, completed, failed and retried; dead-letter queue size; age of the oldest runnable item; lease expirations; timer lateness; delivery latency by outcome; circuit breaker state changes. Logs carry workflow, step and event IDs.
@@ -94,6 +99,7 @@ The system must be tested against these scenarios. "Expected behavior" is the re
 | S-10 | A client retries a request with the same idempotency key. | Exactly one event or workflow is created (F-16). |
 | S-11 | A step fails on every attempt (a "poison" item). | It is dead-lettered after its retry limit and does not delay other work. |
 | S-12 | All workers are down for several minutes. | Accepted work and due retries, and timers if F-11 is built, wait durably and are processed when workers return. Timers fire late, but they fire. |
+| S-13 | A tenant exceeds its rate limit. | Its excess requests get 429 with `Retry-After`; other tenants' requests are unaffected. |
 
 ### Invariants checked by chaos tests
 
@@ -114,16 +120,16 @@ After each scenario, an automated checker verifies:
 - Kubernetes deployment.
 - Exactly-once delivery to receivers (see delivery semantics in section 3).
 - Ordering guarantees: deliveries to an endpoint may arrive in any order.
-- Authentication beyond a per-tenant API key (no users, roles or OAuth).
+- User accounts, passwords, roles and OAuth, except self-service signup if Could F-24 is built.
 - PostgreSQL failover or high availability.
 - Workflow versioning, parallel or branching steps, and child workflows.
-- Production TLS, external secrets management, and data retention or archival jobs.
+- Production TLS, external secrets management, and archiving data before retention deletes it.
 
 ## 6. Constraints
 
 Fixed by the project owner. Changing one requires the owner's agreement and an ADR.
 
-- Java 21, Spring Boot 3, Maven multi-module build with modules `engine-core`, `engine-worker`, `webhook-service`, `chaos`, `loadtest` and `deploy`.
+- Java 21, Spring Boot 4.x (changed from 3 on 2026-11-12, because 3.x no longer receives free patches; recorded in an ADR in Phase 2), Maven multi-module build with modules `engine-core`, `engine-worker`, `webhook-service`, `chaos`, `loadtest` and `deploy`.
 - PostgreSQL is the single source of truth. Redis is used only if an ADR shows it is needed.
 - Docker Compose for local runs, JUnit 5 and Testcontainers for tests, k6 for load tests, Micrometer for metrics.
 - Backend only.
@@ -138,8 +144,16 @@ Fixed by the project owner. Changing one requires the owner's agreement and an A
 | Q-4 | What failure of PostgreSQL itself must be tolerated (none, restart, failover)? | Answered: restart, including unclean. Failover is out of scope. |
 | Q-5 | Are HMAC secrets per tenant or per endpoint? How are they rotated? | Answered: per endpoint, with two active secrets during rotation. |
 | Q-6 | What is the policy for outbound URLs (scheme restrictions, private address ranges, redirects, response size and timeout limits)? | Answered: the policy in section 3 (security). |
-| Q-7 | How do tenants authenticate to the service's API, and is authentication in scope for the first version? | Answered: per-tenant API key, in scope (F-19). |
+| Q-7 | How do tenants authenticate to the service's API, and is authentication in scope for the first version? | Answered: API keys with a lifecycle (F-19) and operator provisioning (F-22) are in scope. Self-service signup is Could (F-24). |
 | Q-8 | What is a "workflow" in this project: a fixed set of step types, or code-defined steps run by workers? (Not a DSL, per non-goals.) | Answered: code-defined steps (F-20). |
 | Q-9 | Is the webhook service a separate deployable from the workflow engine, or one application? | Deferred to Phase 1 (design). |
 | Q-10 | Build tool (Maven or Gradle), and local/CI environment for running PostgreSQL in tests. | Answered: Maven; Testcontainers for PostgreSQL. Where load and chaos tests run is Q-11. |
 | Q-11 | Where do load and chaos tests run (laptop, CI, cloud VM), and how are results kept comparable between runs? | Answered: all tests run on the development laptop under Docker Compose. Load runs use a fixed container CPU and memory budget, run k6 outside the containers, record machine, configuration and git commit with each result, and repeat each run to report median and spread. Results describe that machine only. |
+| Q-12 | Where is rate-limit state kept (in memory per API instance, PostgreSQL, or another store)? | Answered: tenant limits in PostgreSQL so they stay correct with several API instances; the failed-authentication limit in memory. Redis was considered and deferred (ADR 0017). |
+
+## 8. Change log
+
+| Date | Change |
+|------|--------|
+| 2026-11-12 | Added F-21 (rate limiting), F-22 (operator provisioning), F-23 (retention) as Must, F-24 (self-service signup) as Could, and S-13. Extended F-16 and F-19. Retention moved out of the non-goals; user accounts stay out unless F-24 is built. Spring Boot constraint changed from 3 to 4.x. Load-test fan-out fixed at 2 endpoints per event. |
+| 2026-11-12 | Q-12 answered. F-13-ii extended with a 1,000-tenant scenario. Phase 1 approved. |
