@@ -382,6 +382,8 @@ The retry's due time is the task's `run_at`, so it is stored durably and survive
 | 2xx | Completed |
 | Redirect (3xx) | Fail. We don't follow redirects (section 6.5) |
 
+> **Changed in Phase 2 (2026-11-13).** The owner chose the Standard Webhooks behaviour: every non-2xx response, 3xx and 4xx included, is retried until `max_attempts` and then dead-lettered. Redirects are still not followed. [ADR 0005](adr/0005-retry-with-capped-exponential-backoff-and-full-jitter.md) is the record. The table above shows the Phase 1 rule.
+
 **Options considered.** Fixed delay (simple, but hammers a struggling receiver); exponential without jitter (synchronised retry storms); equal jitter (the article's worst performer); decorrelated jitter (comparable to full jitter, but each delay depends on the previous one, which is harder to explain and test); honouring `Retry-After` headers on 429 and 503 (useful, but deferred; it is first on the cut line).
 
 ### 5.4 Dead-letter queue and requeue (F-5)
@@ -808,7 +810,7 @@ Every limit and duration is a setting with a default (CLAUDE.md). Defaults are c
 The detailed per-milestone test plan comes in Phase 2 (`docs/plan.md`). The layers:
 
 - **Unit tests**: pure logic with no I/O: backoff calculation, response classification, signature generation, circuit state transitions, SSRF address checks.
-- **Integration tests** (JUnit 5 + Testcontainers PostgreSQL): claim races, fencing, retries, dead-letter and requeue, delayed steps, sagas, idempotent ingest, tenant isolation (tenant A can't see tenant B), delivery against the test receiver.
+- **Integration tests** (JUnit 6 + Testcontainers PostgreSQL): claim races, fencing, retries, dead-letter and requeue, delayed steps, sagas, idempotent ingest, tenant isolation (tenant A can't see tenant B), delivery against the test receiver.
 - **Chaos tests**: section 8.
 - **Load tests**: k6 baseline (F-13-i) first, advanced scenarios (F-13-ii) later, run as described in requirements Q-11. The advanced scenarios include a run with about 1,000 mostly idle tenants, which measures whether the claim path slows down as the number of tenants grows.
 
@@ -845,7 +847,7 @@ Proposed here, not added. Each is approved in Phase 2, with versions checked aga
 | PostgreSQL JDBC driver | Database driver | Check pinning behaviour (D13) |
 | `spring-boot-starter-flyway` | Versioned migrations | D12. Boot 4 needs this starter to auto-configure Flyway; Flyway's PostgreSQL module also needs checking |
 | `spring-boot-starter-actuator` | Health and metrics endpoints | Exposes Micrometer (fixed stack) |
-| Spring Boot test starter, Testcontainers 2.x (PostgreSQL) | Tests | Boot 4 manages Testcontainers 2.0. The release notes don't name the JUnit version Boot manages; checked in Phase 2 against the fixed "JUnit 5" |
+| Spring Boot test starter, Testcontainers 2.x (PostgreSQL) | Tests | Boot 4 manages Testcontainers 2.0. Boot 4.1.2 manages JUnit 6.0.3, adopted with the owner's agreement (ADR 0002) |
 
 **Not used:** JPA, Spring Security, Resilience4j, Redis, any message broker, any third-party HTTP client. Optional later and separately approved: a Prometheus registry plus Prometheus and Grafana containers for viewing metrics, and Awaitility for async test assertions (hand-written polling helpers work too).
 

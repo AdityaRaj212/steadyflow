@@ -58,7 +58,7 @@ Build a workflow engine whose state lives in PostgreSQL, so that work survives p
 - Spring Boot 4.x, Maven multi-module build
 - PostgreSQL
 - Docker Compose (local runs)
-- JUnit 5 and Testcontainers (tests)
+- JUnit 6 and Testcontainers (tests)
 - k6 (load tests)
 - Micrometer (metrics)
 

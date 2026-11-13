@@ -131,7 +131,7 @@ Fixed by the project owner. Changing one requires the owner's agreement and an A
 
 - Java 21, Spring Boot 4.x (changed from 3 on 2026-11-12, because 3.x no longer receives free patches; recorded in an ADR in Phase 2), Maven multi-module build with modules `engine-core`, `engine-worker`, `webhook-service`, `chaos`, `loadtest` and `deploy`.
 - PostgreSQL is the single source of truth. Redis is used only if an ADR shows it is needed.
-- Docker Compose for local runs, JUnit 5 and Testcontainers for tests, k6 for load tests, Micrometer for metrics.
+- Docker Compose for local runs, JUnit 6 (changed from 5 on 2026-11-13, because Spring Boot 4.1 manages JUnit 6; see ADR 0002) and Testcontainers for tests, k6 for load tests, Micrometer for metrics.
 - Backend only.
 
 ## 7. Open questions
@@ -157,3 +157,4 @@ Fixed by the project owner. Changing one requires the owner's agreement and an A
 |------|--------|
 | 2026-11-12 | Added F-21 (rate limiting), F-22 (operator provisioning), F-23 (retention) as Must, F-24 (self-service signup) as Could, and S-13. Extended F-16 and F-19. Retention moved out of the non-goals; user accounts stay out unless F-24 is built. Spring Boot constraint changed from 3 to 4.x. Load-test fan-out fixed at 2 endpoints per event. |
 | 2026-11-12 | Q-12 answered. F-13-ii extended with a 1,000-tenant scenario. Phase 1 approved. |
+| 2026-11-13 | Test constraint changed from JUnit 5 to JUnit 6 (ADR 0002). |
