@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: steadyflow
+  datasource:
+    # Defaults suit running the jar against the Compose PostgreSQL from the host.
+    # Containers override these with SPRING_DATASOURCE_* environment variables.
+    url: jdbc:postgresql://localhost:5432/steadyflow
+    username: steadyflow
+    # No password here: set SPRING_DATASOURCE_PASSWORD. Secrets are never committed.
+  # spring.flyway.* is ignored: migrations are wired in SchemaMigrationConfig.
+
+steadyflow:
+  # Which roles this process runs (ADR 0003). Override with STEADYFLOW_ROLES=api or STEADYFLOW_ROLES=worker.
+  roles: api,worker
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health

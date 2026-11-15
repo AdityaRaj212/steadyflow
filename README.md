@@ -114,7 +114,7 @@ Homebrew's `docker-compose` and `docker-buildx` plugins also need `"cliPluginsEx
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0019 accepted, 0020 proposed)
+- [Architecture decision records](docs/adr/) (0002 to 0020 accepted)
 - [Build plan](docs/plan.md)
 - [Learning notes](docs/learning-notes.md)
 

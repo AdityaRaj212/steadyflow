@@ -9,6 +9,9 @@ out/
 .gradle/
 !gradle/wrapper/gradle-wrapper.jar
 
+# docs
+docs/interview-questions.md
+
 # Java
 *.class
 *.jar

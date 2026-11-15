@@ -1,0 +1,64 @@
+# Local stack: PostgreSQL, one API container and two worker containers from one image (ADR 0003).
+# Usage (from this directory): cp .env.example .env && docker compose up --build
+
+name: steadyflow
+
+x-app: &app
+  image: steadyflow/webhook-service:dev
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  depends_on:
+    postgres:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health"]
+    interval: 5s
+    timeout: 3s
+    retries: 5
+    start_period: 30s
+  restart: unless-stopped
+
+x-app-env: &app-env
+  SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/steadyflow
+  SPRING_DATASOURCE_USERNAME: steadyflow
+  SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+
+services:
+  postgres:
+    # Keep in step with ApplicationStartupIT.
+    image: postgres:18.7
+    environment:
+      POSTGRES_DB: steadyflow
+      POSTGRES_USER: steadyflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+    ports:
+      # Bound to the host's loopback only, for running the app or psql from the host.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      # PostgreSQL 18 images keep data under /var/lib/postgresql/18/docker, so the volume mounts the parent.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U steadyflow -d steadyflow"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  api:
+    <<: *app
+    environment:
+      <<: *app-env
+      STEADYFLOW_ROLES: api
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  worker:
+    <<: *app
+    environment:
+      <<: *app-env
+      STEADYFLOW_ROLES: worker
+    deploy:
+      replicas: 2
+
+volumes:
+  pgdata:
