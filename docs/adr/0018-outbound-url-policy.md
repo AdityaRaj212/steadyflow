@@ -1,6 +1,6 @@
 # 0018. Outbound URL policy against server-side request forgery
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

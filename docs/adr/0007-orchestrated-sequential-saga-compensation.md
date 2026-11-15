@@ -1,6 +1,6 @@
 # 0007. Orchestrated, sequential, reverse-order saga compensation
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

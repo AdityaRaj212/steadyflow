@@ -1,6 +1,6 @@
 # 0014. Plain SQL with Spring JDBC, Flyway migrations, PostgreSQL 18
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

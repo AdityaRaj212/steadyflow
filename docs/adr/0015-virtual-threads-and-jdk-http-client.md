@@ -1,6 +1,6 @@
 # 0015. Virtual threads for step execution, JDK HttpClient for delivery
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

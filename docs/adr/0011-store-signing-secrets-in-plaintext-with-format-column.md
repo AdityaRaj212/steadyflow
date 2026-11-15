@@ -1,6 +1,6 @@
 # 0011. Store signing secrets in plaintext, with a format column
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

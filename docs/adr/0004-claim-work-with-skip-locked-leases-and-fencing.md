@@ -1,6 +1,6 @@
 # 0004. Claim work with SKIP LOCKED, leases in run_at, heartbeats and fencing tokens
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

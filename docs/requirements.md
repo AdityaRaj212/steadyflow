@@ -158,3 +158,5 @@ Fixed by the project owner. Changing one requires the owner's agreement and an A
 | 2026-11-12 | Added F-21 (rate limiting), F-22 (operator provisioning), F-23 (retention) as Must, F-24 (self-service signup) as Could, and S-13. Extended F-16 and F-19. Retention moved out of the non-goals; user accounts stay out unless F-24 is built. Spring Boot constraint changed from 3 to 4.x. Load-test fan-out fixed at 2 endpoints per event. |
 | 2026-11-12 | Q-12 answered. F-13-ii extended with a 1,000-tenant scenario. Phase 1 approved. |
 | 2026-11-13 | Test constraint changed from JUnit 5 to JUnit 6 (ADR 0002). |
+| 2026-11-14 | Phase 2 approved: ADRs 0002 to 0019 accepted. |
+| 2026-11-15 | ADR 0020 approved

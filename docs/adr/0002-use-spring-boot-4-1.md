@@ -1,6 +1,6 @@
 # 0002. Use Spring Boot 4.1
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

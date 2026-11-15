@@ -1,6 +1,6 @@
 # Build plan
 
-Status: draft for Phase 2 review.
+Status: approved (Phase 2, 2026-11-14).
 
 This plan turns [requirements.md](requirements.md), [design.md](design.md) and the ADRs in [adr/](adr/) into milestones. They are ordered so that something runs end to end early: an event goes from the API to a test receiver at the end of M2, and later milestones harden that path. Every requirement ID appears in at least one milestone.
 
@@ -20,7 +20,7 @@ If a design assumption breaks, stop, say so, and write a new ADR.
 
 ## Prerequisites (owner actions before M0)
 
-Rechecked on 2026-11-13. The machine is an Apple M4 with 16 GB RAM.
+All done as of 2026-11-14 (Temurin 21.0.13, colima with 4 CPUs and 8 GiB, Docker Compose 5.1.1, k6 2.4.0). The machine is an Apple M4 with 16 GB RAM.
 
 | Item | State found | Needed |
 |---|---|---|

@@ -1,6 +1,6 @@
 # 0009. Idempotency per layer, with the task table as the outbox
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

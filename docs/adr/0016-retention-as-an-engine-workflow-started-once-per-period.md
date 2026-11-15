@@ -1,6 +1,6 @@
 # 0016. Retention as an engine workflow started once per period
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

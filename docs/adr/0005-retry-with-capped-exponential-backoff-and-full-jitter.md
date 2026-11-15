@@ -1,6 +1,6 @@
 # 0005. Retry with capped exponential backoff and full jitter
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

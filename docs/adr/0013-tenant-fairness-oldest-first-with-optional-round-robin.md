@@ -1,6 +1,6 @@
 # 0013. Tenant fairness: oldest-first now, round-robin claiming as an option
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

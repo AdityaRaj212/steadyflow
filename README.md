@@ -2,9 +2,9 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: design phase. Implementation has not started.**
+**Status: building (Phase 3). Milestone M0, the build skeleton and local stack, is done. No engine or webhook features exist yet.**
 
-Nothing described below exists yet. This README describes the intended scope; it will be updated as features are built and measured.
+What exists today: the Maven multi-module build, one application image that runs as an API or worker process, two empty database schemas migrated at startup, and a Docker Compose stack with health checks. Everything under "Planned scope" is still to be built; this README is updated as features are built and measured.
 
 ## Goal
 
@@ -64,19 +64,59 @@ Build a workflow engine whose state lives in PostgreSQL, so that work survives p
 
 The stack may be refined by ADRs in [docs/adr/](docs/adr/). Further dependencies are added only after discussion and, where significant, an ADR.
 
+## Running locally
+
+You need JDK 21 and a Docker engine (this project is developed with colima on macOS). Maven is not needed: the Maven Wrapper (`./mvnw`) downloads Maven 3.9.16 and checks its SHA-256.
+
+Build and run all tests (integration tests start PostgreSQL 18.7 with Testcontainers):
+
+```sh
+./mvnw verify
+```
+
+Start the stack (PostgreSQL, one API container, two worker containers):
+
+```sh
+cd deploy
+cp .env.example .env        # local-only database password; .env is ignored by git
+docker compose up --build -d
+docker compose ps           # all four containers should become "healthy"
+curl http://127.0.0.1:8080/actuator/health
+docker compose down         # add -v to also delete the database volume
+```
+
+**Using colima.** Testcontainers does not read Docker contexts, so it needs two settings:
+
+```sh
+# ~/.testcontainers.properties
+docker.host=unix\:///Users/<you>/.colima/default/docker.sock
+```
+
+```sh
+# shell profile, for example ~/.zshrc. Ryuk, the Testcontainers clean-up container,
+# mounts the socket path as seen inside the colima VM.
+export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
+```
+
+Homebrew's `docker-compose` and `docker-buildx` plugins also need `"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]` in `~/.docker/config.json`.
+
 ## Roadmap
 
 - [x] Phase 0: Requirements ([docs/requirements.md](docs/requirements.md))
 - [x] Phase 1: System design ([docs/design.md](docs/design.md))
-- [ ] Phase 2: ADRs and plan ([docs/adr/](docs/adr/), [docs/plan.md](docs/plan.md), draft)
+- [x] Phase 2: ADRs and plan ([docs/adr/](docs/adr/), [docs/plan.md](docs/plan.md))
 - [ ] Phase 3: Build, one milestone at a time
+  - [x] M0: build skeleton and local stack
+  - [ ] M1: engine happy path
+  - [ ] M2 to M8: see [docs/plan.md](docs/plan.md)
 
 ## Documentation
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0019 proposed)
-- [Build plan](docs/plan.md) (draft)
+- [Architecture decision records](docs/adr/) (0002 to 0019 accepted, 0020 proposed)
+- [Build plan](docs/plan.md)
+- [Learning notes](docs/learning-notes.md)
 
 ## License
 

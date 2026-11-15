@@ -1,6 +1,6 @@
 # 0017. Token-bucket rate limiting, with tenant buckets in PostgreSQL
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

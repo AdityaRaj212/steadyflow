@@ -1,6 +1,6 @@
 # 0012. Shared circuit breaker in PostgreSQL, plus a per-worker bulkhead
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context

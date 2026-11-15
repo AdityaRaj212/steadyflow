@@ -1,6 +1,6 @@
 # 0003. One application with API and worker roles
 
-- Status: Proposed
+- Status: Accepted (2026-11-14)
 - Date: 2026-11-12
 
 ## Context
