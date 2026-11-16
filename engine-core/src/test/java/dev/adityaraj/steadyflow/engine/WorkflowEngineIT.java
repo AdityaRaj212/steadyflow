@@ -209,6 +209,78 @@ class WorkflowEngineIT {
     }
 
     @Test
+    void inspectOfAnUnknownWorkflowIsEmpty() {
+        WorkflowEngine engine = db.engine(registry("order", c -> StepResult.completed(null)));
+        assertThat(engine.inspect(UUID.randomUUID())).isEmpty();
+    }
+
+    @Test
+    void inspectShowsHeaderStepsAndAttemptsGroupedAndOrdered() {
+        AtomicInteger step0Runs = new AtomicInteger();
+        List<WorkflowView> seenMidStep = new ArrayList<>();
+        WorkflowEngine[] engineRef = new WorkflowEngine[1];
+        WorkflowRegistry registry = registry("inspect",
+                c -> {
+                    if (step0Runs.incrementAndGet() == 1) {
+                        throw new IllegalStateException("first try fails");
+                    }
+                    return StepResult.completed("{\"step\":0}");
+                },
+                c -> {
+                    // Look at the run from inside the handler: T2 has committed, T3 has not started.
+                    seenMidStep.add(engineRef[0].inspect(c.workflowId()).orElseThrow());
+                    return StepResult.completed(null);
+                });
+        WorkflowEngine engine = db.engine(registry);
+        engineRef[0] = engine;
+        UUID id = engine.start("inspect", "key-9", "tenant-x", "{}").workflowId();
+
+        assertThat(db.processor(registry, "w1").process(claimOne("w1"))).contains(Decision.RETRY_SCHEDULED);
+        db.jdbc.sql("UPDATE engine.task SET run_at = now()").update();  // skip the retry delay
+        assertThat(db.processor(registry, "w2").process(claimOne("w2"))).contains(Decision.COMPLETED);
+        assertThat(db.processor(registry, "w1").process(claimOne("w1"))).contains(Decision.COMPLETED);
+
+        // Mid-step view: step 1 is running and its only attempt has no outcome yet.
+        WorkflowView mid = seenMidStep.getFirst();
+        assertThat(mid.status()).isEqualTo(WorkflowStatus.RUNNING);
+        assertThat(mid.currentStep()).isEqualTo(1);
+        assertThat(mid.steps()).extracting(WorkflowView.StepView::status)
+                .containsExactly(StepStatus.COMPLETED, StepStatus.RUNNING);
+        assertThat(mid.steps().get(1).attempts()).singleElement().satisfies(a -> {
+            assertThat(a.workerId()).isEqualTo("w1");
+            assertThat(a.outcome()).isEmpty();
+            assertThat(a.finishedAt()).isEmpty();
+        });
+
+        // Final view: header fields, steps in index order, each step's own attempts in attempt order.
+        WorkflowView view = engine.inspect(id).orElseThrow();
+        assertThat(view.id()).isEqualTo(id);
+        assertThat(view.workflowType()).isEqualTo("inspect");
+        assertThat(view.idempotencyKey()).isEqualTo("key-9");
+        assertThat(view.partitionKey()).isEqualTo("tenant-x");
+        assertThat(view.createdAt()).isNotNull();
+        assertThat(view.status()).isEqualTo(WorkflowStatus.COMPLETED);
+        assertThat(view.steps()).extracting(WorkflowView.StepView::stepIndex).containsExactly(0, 1);
+
+        WorkflowView.StepView step0 = view.steps().get(0);
+        assertThat(step0.output()).contains("{\"step\": 0}");
+        assertThat(step0.attempts()).extracting(WorkflowView.AttemptView::attempt).containsExactly(1, 2);
+        assertThat(step0.attempts()).extracting(WorkflowView.AttemptView::workerId).containsExactly("w1", "w2");
+        assertThat(step0.attempts()).extracting(a -> a.outcome().orElseThrow()).containsExactly("RETRY", "COMPLETED");
+        assertThat(step0.attempts().get(0).error()).hasValueSatisfying(e -> assertThat(e).contains("first try fails"));
+        assertThat(step0.attempts().get(1).error()).isEmpty();
+        assertThat(step0.attempts()).allSatisfy(a -> {
+            assertThat(a.finishedAt()).isPresent();
+            assertThat(a.finishedAt().orElseThrow()).isAfterOrEqualTo(a.startedAt());
+        });
+
+        assertThat(view.steps().get(1).attempts()).singleElement().satisfies(a -> {
+            assertThat(a.attempt()).isEqualTo(1);
+            assertThat(a.outcome()).contains("COMPLETED");
+        });
+    }
+
+    @Test
     void failDeadLettersAtOnceAndRunsTheHook() {
         WorkflowRegistry registry = registry("bad", c -> StepResult.fail("HTTP 400")
                 .withHook(d -> db.jdbc.sql("INSERT INTO hook_writes VALUES (:id, :d)")
