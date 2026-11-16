@@ -1,0 +1,156 @@
+package dev.adityaraj.steadyflow.worker;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+import dev.adityaraj.steadyflow.engine.StepProcessor;
+import dev.adityaraj.steadyflow.engine.WorkflowEngine;
+import dev.adityaraj.steadyflow.engine.api.Decision;
+import dev.adityaraj.steadyflow.engine.api.StepHandler;
+import dev.adityaraj.steadyflow.engine.internal.ClaimedTask;
+import dev.adityaraj.steadyflow.engine.api.StepDefinition;
+import dev.adityaraj.steadyflow.engine.api.StepResult;
+import dev.adityaraj.steadyflow.engine.api.StepStatus;
+import dev.adityaraj.steadyflow.engine.api.WorkflowDefinition;
+import dev.adityaraj.steadyflow.engine.api.WorkflowRegistry;
+import dev.adityaraj.steadyflow.engine.api.WorkflowStatus;
+import dev.adityaraj.steadyflow.engine.api.WorkflowView;
+import dev.adityaraj.steadyflow.engine.testing.EngineTestDatabase;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/** M1 acceptance: a three-step workflow runs to COMPLETED across two workers, each step seeing the last one's output. */
+class WorkerIT {
+
+    private static final WorkerSettings WORKER_SETTINGS =
+            new WorkerSettings(4, Duration.ofMillis(20), Duration.ofMillis(200), Duration.ofSeconds(5));
+    private static EngineTestDatabase db;
+
+    @BeforeAll
+    static void startDatabase() {
+        db = new EngineTestDatabase();
+    }
+
+    @AfterAll
+    static void stopDatabase() {
+        db.close();
+    }
+
+    @BeforeEach
+    void reset() {
+        db.reset();
+    }
+
+    @Test
+    void threeStepWorkflowCompletesAcrossTwoWorkers() throws Exception {
+        Set<String> workersSeen = ConcurrentHashMap.newKeySet();
+        WorkflowRegistry registry = new WorkflowRegistry(List.of(new WorkflowDefinition("chain", List.of(
+                step("first", c -> StepResult.completed("{\"count\":1}")),
+                step("second", c -> {
+                    int previous = Integer.parseInt(c.output(0).orElseThrow().replaceAll("\\D", ""));
+                    return StepResult.completed("{\"count\":" + (previous + 1) + "}");
+                }),
+                step("third", c -> {
+                    int previous = Integer.parseInt(c.output(1).orElseThrow().replaceAll("\\D", ""));
+                    return StepResult.completed("{\"count\":" + (previous + 1) + ",\"input\":" + c.input() + "}");
+                })))));
+        WorkflowEngine engine = db.engine(registry);
+        Worker w1 = worker(registry, "w1", workersSeen);
+        Worker w2 = worker(registry, "w2", workersSeen);
+
+        int runs = 20;
+        UUID[] ids = new UUID[runs];
+        for (int i = 0; i < runs; i++) {
+            ids[i] = engine.start("chain", "k" + i, "tenant-" + (i % 3), "{\"i\":" + i + "}").workflowId();
+        }
+        w1.start();
+        w2.start();
+        try {
+            awaitAllTerminal(engine, ids, Duration.ofSeconds(30));
+        } finally {
+            w1.stop();
+            w2.stop();
+        }
+
+        for (int i = 0; i < runs; i++) {
+            WorkflowView view = engine.inspect(ids[i]).orElseThrow();
+            assertThat(view.status()).as("workflow %s", i).isEqualTo(WorkflowStatus.COMPLETED);
+            assertThat(view.steps()).extracting(WorkflowView.StepView::status).containsExactly(
+                    StepStatus.COMPLETED, StepStatus.COMPLETED, StepStatus.COMPLETED);
+            assertThat(view.steps().get(2).output()).contains("{\"count\": 3, \"input\": {\"i\": " + i + "}}");
+            assertThat(view.steps()).allSatisfy(s -> assertThat(s.attempts()).hasSize(1));
+        }
+        assertThat(workersSeen).containsExactlyInAnyOrder("w1", "w2");
+        assertThat(db.jdbc.sql("SELECT count(*) FROM engine.task").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void stopIsIdempotentAndStartAfterStopIsRefusedQuietly() {
+        Worker worker = worker(new WorkflowRegistry(List.of()), "w", ConcurrentHashMap.newKeySet());
+        worker.start();
+        worker.start();
+        assertThat(worker.isRunning()).isTrue();
+        worker.stop();
+        worker.stop();
+        assertThat(worker.isRunning()).isFalse();
+    }
+
+    private static StepDefinition step(String name, StepHandler handler) {
+        return new StepDefinition(name, handler, EngineTestDatabase.SETTINGS.defaultRetryPolicy(), Duration.ofSeconds(5));
+    }
+
+    private static Worker worker(WorkflowRegistry registry, String id, Set<String> workersSeen) {
+        return new Worker(id, db.tasks, new ObservingProcessor(db, registry, id, workersSeen),
+                EngineTestDatabase.SETTINGS, WORKER_SETTINGS);
+    }
+
+    /** Records which worker processed something, then delegates to the real processor. */
+    private static final class ObservingProcessor extends StepProcessor {
+        private final String id;
+        private final Set<String> seen;
+
+        ObservingProcessor(EngineTestDatabase db, WorkflowRegistry registry, String id, Set<String> seen) {
+            super(registry, db.workflows, db.steps, db.tasks, db.transaction, EngineTestDatabase.SETTINGS, id);
+            this.id = id;
+            this.seen = seen;
+        }
+
+        @Override
+        public Optional<Decision> process(ClaimedTask task) {
+            seen.add(id);
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return super.process(task);
+        }
+    }
+
+    private static void awaitAllTerminal(WorkflowEngine engine, UUID[] ids, Duration timeout) throws InterruptedException {
+        Instant deadline = Instant.now().plus(timeout);
+        while (Instant.now().isBefore(deadline)) {
+            boolean allDone = true;
+            for (UUID id : ids) {
+                if (!engine.inspect(id).orElseThrow().status().isTerminal()) {
+                    allDone = false;
+                    break;
+                }
+            }
+            if (allDone) {
+                return;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("workflows did not finish within " + timeout);
+    }
+}

@@ -9,6 +9,8 @@ import java.net.http.HttpResponse;
 import java.sql.Timestamp;
 import java.time.Duration;
 
+import dev.adityaraj.steadyflow.engine.WorkflowEngine;
+import dev.adityaraj.steadyflow.worker.Worker;
 import dev.adityaraj.steadyflow.webhook.config.Role;
 import dev.adityaraj.steadyflow.webhook.config.SteadyflowProperties;
 import org.junit.jupiter.api.AfterAll;
@@ -57,6 +59,15 @@ class ApplicationStartupIT {
             SteadyflowProperties properties = context.getBean(SteadyflowProperties.class);
             assertThat(properties.has(Role.API)).isEqualTo(api);
             assertThat(properties.has(Role.WORKER)).isEqualTo(worker);
+            assertThat(context.getBeanProvider(WorkflowEngine.class).getIfAvailable())
+                    .as("the engine is available to every role").isNotNull();
+            Worker workerBean = context.getBeanProvider(Worker.class).getIfAvailable();
+            if (worker) {
+                assertThat(workerBean).as("worker role runs a Worker").isNotNull();
+                assertThat(workerBean.isRunning()).isTrue();
+            } else {
+                assertThat(workerBean).as("api role runs no Worker").isNull();
+            }
 
             HttpResponse<String> health = get(context, "/actuator/health");
             assertThat(health.statusCode()).isEqualTo(200);
@@ -69,8 +80,9 @@ class ApplicationStartupIT {
         try (ConfigurableApplicationContext context = start("api,worker")) {
             JdbcClient jdbc = context.getBean(JdbcClient.class);
 
-            Timestamp engineV1 = installedOn(jdbc, "engine");
-            Timestamp webhookV1 = installedOn(jdbc, "webhook");
+            Timestamp engineV1 = installedOn(jdbc, "engine", "1");
+            Timestamp webhookV1 = installedOn(jdbc, "webhook", "1");
+            assertThat(installedOn(jdbc, "engine", "2")).as("engine V2 (tables) applied").isNotNull();
 
             // now() is the transaction start time, so a strictly earlier timestamp means
             // the engine migration committed before the webhook migration began.
@@ -78,10 +90,11 @@ class ApplicationStartupIT {
         }
     }
 
-    private static Timestamp installedOn(JdbcClient jdbc, String schema) {
+    private static Timestamp installedOn(JdbcClient jdbc, String schema, String version) {
         // The schema name comes from this test, never from user input.
         return jdbc.sql("SELECT installed_on FROM " + schema + ".flyway_schema_history"
-                        + " WHERE version = '1' AND success")
+                        + " WHERE version = :version AND success")
+                .param("version", version)
                 .query(Timestamp.class)
                 .single();
     }

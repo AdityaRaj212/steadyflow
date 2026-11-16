@@ -19,6 +19,10 @@
             <groupId>dev.adityaraj.steadyflow</groupId>
             <artifactId>engine-core</artifactId>
         </dependency>
+        <dependency>
+            <groupId>dev.adityaraj.steadyflow</groupId>
+            <artifactId>engine-worker</artifactId>
+        </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>

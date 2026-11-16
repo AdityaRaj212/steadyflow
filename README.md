@@ -2,9 +2,9 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestone M0, the build skeleton and local stack, is done. No engine or webhook features exist yet.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack) and M1 (engine happy path) are done. No webhook features exist yet.**
 
-What exists today: the Maven multi-module build, one application image that runs as an API or worker process, two empty database schemas migrated at startup, and a Docker Compose stack with health checks. Everything under "Planned scope" is still to be built; this README is updated as features are built and measured.
+What exists today: the Maven multi-module build, one application image that runs as an API or worker process, a Docker Compose stack with health checks, and the engine's happy path: workflows defined in Java as ordered steps, idempotent start, `SKIP LOCKED` claiming with leases and fencing tokens, fenced completion with completion hooks, and a worker runtime on virtual threads. Retries with jitter, heartbeats, timeouts and dead-letter requeue are not built yet (M3). Everything under "Planned scope" is still to be built; this README is updated as features are built and measured.
 
 ## Goal
 
@@ -107,8 +107,9 @@ Homebrew's `docker-compose` and `docker-buildx` plugins also need `"cliPluginsEx
 - [x] Phase 2: ADRs and plan ([docs/adr/](docs/adr/), [docs/plan.md](docs/plan.md))
 - [ ] Phase 3: Build, one milestone at a time
   - [x] M0: build skeleton and local stack
-  - [ ] M1: engine happy path
-  - [ ] M2 to M8: see [docs/plan.md](docs/plan.md)
+  - [x] M1: engine happy path
+  - [ ] M2: webhook path end to end
+  - [ ] M3 to M8: see [docs/plan.md](docs/plan.md)
 
 ## Documentation
 

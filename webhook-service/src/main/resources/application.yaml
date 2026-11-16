@@ -12,6 +12,20 @@ spring:
 steadyflow:
   # Which roles this process runs (ADR 0003). Override with STEADYFLOW_ROLES=api or STEADYFLOW_ROLES=worker.
   roles: api,worker
+  # Engine settings (design.md section 10). Durations use Spring's format: 30s, 500ms, 5m.
+  engine:
+    lease-duration: 30s          # how long a claim keeps a task away from other workers
+    step-execution-timeout: 60s  # default per-step limit (enforced from milestone M3)
+    retry:
+      base: 1s
+      cap: 5m
+      max-attempts: 8
+  # Worker role only.
+  worker:
+    max-in-flight: 64
+    poll-interval-min: 100ms
+    poll-interval-max: 2s
+    shutdown-grace: 20s
 
 management:
   endpoints:
