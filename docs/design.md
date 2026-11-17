@@ -153,7 +153,7 @@ erDiagram
     }
     TENANT {
         uuid id PK
-        text name
+        text name "unique, ignoring case (ADR 0021)"
         text status "ACTIVE or SUSPENDED"
         int rate_limit_override "null uses the default"
     }

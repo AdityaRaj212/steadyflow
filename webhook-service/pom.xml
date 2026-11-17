@@ -60,6 +60,12 @@
             <artifactId>testcontainers-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- The test receiver: an independent signature verifier, so tests don't check our signer against itself. -->
+        <dependency>
+            <groupId>dev.adityaraj.steadyflow</groupId>
+            <artifactId>chaos</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

@@ -8,6 +8,9 @@ spring:
     username: steadyflow
     # No password here: set SPRING_DATASOURCE_PASSWORD. Secrets are never committed.
   # spring.flyway.* is ignored: migrations are wired in SchemaMigrationConfig.
+  jackson:
+    # JSON fields are snake_case (event_id, endpoint_id), matching the query parameters.
+    property-naming-strategy: SNAKE_CASE
 
 steadyflow:
   # Which roles this process runs (ADR 0003). Override with STEADYFLOW_ROLES=api or STEADYFLOW_ROLES=worker.
@@ -20,6 +23,17 @@ steadyflow:
       base: 1s
       cap: 5m
       max-attempts: 8
+  # Operator API (ADR 0008): the hex SHA-256 of the operator key, never the key itself.
+  # Set STEADYFLOW_OPERATOR_KEY_HASH. Unset means /admin/v1 rejects every request.
+  operator:
+    key-hash:
+  ingest:
+    max-payload-bytes: 262144    # 256 KB (requirements)
+  # Outbound webhook calls (ADR 0015).
+  http:
+    connect-timeout: 5s
+    request-timeout: 10s
+    max-response-bytes: 1024     # how much of a receiver's response body is read and logged
   # Worker role only.
   worker:
     max-in-flight: 64

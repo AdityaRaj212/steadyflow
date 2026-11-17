@@ -1,5 +1,6 @@
-# Local stack: PostgreSQL, one API container and two worker containers from one image (ADR 0003).
-# Usage (from this directory): cp .env.example .env && docker compose up --build
+# Local stack: PostgreSQL, one API container and two worker containers from one image (ADR 0003),
+# plus the test receiver that webhooks are delivered to.
+# Usage (from this directory): cp .env.example .env, fill it in, then docker compose up --build
 
 name: steadyflow
 
@@ -23,6 +24,7 @@ x-app-env: &app-env
   SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/steadyflow
   SPRING_DATASOURCE_USERNAME: steadyflow
   SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+  STEADYFLOW_OPERATOR_KEY_HASH: ${OPERATOR_KEY_HASH:?set OPERATOR_KEY_HASH in .env, see .env.example}
 
 services:
   postgres:
@@ -59,6 +61,22 @@ services:
       STEADYFLOW_ROLES: worker
     deploy:
       replicas: 2
+
+  receiver:
+    # Test receiver: workers deliver to http://receiver:9000/hooks/<name>; the host reaches its
+    # control API on 127.0.0.1:9000 (deploy/e2e-smoke.sh). Not part of a production deployment.
+    image: steadyflow/test-receiver:dev
+    build:
+      context: ..
+      dockerfile: deploy/receiver.Dockerfile
+    ports:
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/_control/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
 
 volumes:
   pgdata:

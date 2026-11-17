@@ -2,9 +2,26 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack) and M1 (engine happy path) are done. No webhook features exist yet.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path) and M2 (webhook path end to end) are done.**
 
-What exists today: the Maven multi-module build, one application image that runs as an API or worker process, a Docker Compose stack with health checks, and the engine's happy path: workflows defined in Java as ordered steps, idempotent start, `SKIP LOCKED` claiming with leases and fencing tokens, fenced completion with completion hooks, and a worker runtime on virtual threads. Retries with jitter, heartbeats, timeouts and dead-letter requeue are not built yet (M3). Everything under "Planned scope" is still to be built; this README is updated as features are built and measured.
+What exists today:
+- **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
+- **Engine.** Workflows defined in Java as ordered steps, idempotent start, `SKIP LOCKED` claiming with leases and fencing tokens, fenced completion with completion hooks, and a worker runtime on virtual threads.
+- **Webhook service:**
+  - an operator API that creates tenants and their first API key;
+  - API-key authentication (only SHA-256 hashes are stored);
+  - endpoint CRUD with event-type subscriptions;
+  - `POST /v1/events` with idempotency keys, a 256 KB cap, and fan-out in the same transaction as the event;
+  - delivery signed with the [Standard Webhooks](https://www.standardwebhooks.com/) scheme;
+  - a delivery log of every attempt.
+
+Not built yet:
+- M3: retries with jitter (retries currently wait a fixed delay), heartbeats, timeouts and dead-letter requeue.
+- M4: circuit breaker, rate limiting, the outbound URL policy against SSRF, key revocation and expiry APIs, tenant suspension and secret rotation.
+
+Everything else under "Planned scope" is also still to be built. This README is updated as features are built and measured.
+
+**Known limitation (ADR 0011).** Endpoint signing secrets are stored in plaintext in PostgreSQL, because computing an HMAC needs the original secret. Anyone with read access to the database can read them. They are never logged and never returned after the endpoint is created.
 
 ## Goal
 
@@ -74,16 +91,46 @@ Build and run all tests (integration tests start PostgreSQL 18.7 with Testcontai
 ./mvnw verify
 ```
 
-Start the stack (PostgreSQL, one API container, two worker containers):
+Start the stack (PostgreSQL, one API container, two worker containers and the test receiver):
 
 ```sh
 cd deploy
-cp .env.example .env        # local-only database password; .env is ignored by git
+cp .env.example .env        # .env is ignored by git
+# In .env: set a local-only POSTGRES_PASSWORD, and OPERATOR_KEY_HASH as .env.example explains.
 docker compose up --build -d
-docker compose ps           # all four containers should become "healthy"
+docker compose ps           # all five containers should become "healthy"
 curl http://127.0.0.1:8080/actuator/health
 docker compose down         # add -v to also delete the database volume
 ```
+
+Take one event end to end (M2's acceptance test). The script prints ids only, never keys or secrets:
+
+```sh
+export OPERATOR_KEY=<the key whose SHA-256 you put in .env>
+deploy/e2e-smoke.sh         # needs curl and jq; ends with "PASS: event ... delivered, verified and logged"
+```
+
+### The API in brief
+
+Every route sends `Authorization: Bearer <key>`. JSON fields are snake_case.
+
+| Route | Key | Purpose |
+|---|---|---|
+| `POST /admin/v1/tenants`, `GET /admin/v1/tenants` | operator | Create a tenant (returns its first API key, once) and list tenants. Names are unique ignoring case, and a taken name returns 409 |
+| `POST /v1/endpoints`, `GET /v1/endpoints`, `GET/PATCH/DELETE /v1/endpoints/{id}` | tenant | Endpoint CRUD. `event_types` lists the subscribed types, or `["*"]` for all. Creating an endpoint returns its `whsec_...` signing secret, once |
+| `POST /v1/events` | tenant | Ingest. Headers: `Idempotency-Key` (required) and `Event-Type` (such as `invoice.paid`). The body is any JSON document up to 256 KB, delivered byte for byte. Returns 202 with `event_id`. Repeating the same key and body returns the same event; the same key with a different body or type returns 409 |
+| `GET /v1/events/{id}`, `GET /v1/events/{id}/deliveries` | tenant | An event and its deliveries' statuses |
+| `GET /v1/deliveries?endpoint_id=&status=&from=&to=&limit=` | tenant | Search deliveries (`status`: `PENDING`, `RETRYING`, `DELIVERED`, `DEAD_LETTERED`) |
+| `GET /v1/deliveries/{id}`, `GET /v1/deliveries/{id}/attempts` | tenant | One delivery and its attempt log: HTTP status or error, duration, and the start of the response body |
+
+Another tenant's resources return 404. A missing, unknown, wrong, revoked or expired key gets 401, and a suspended tenant gets 403.
+
+**What receivers get.** Each delivery is a `POST` with the tenant's exact bytes and three headers, following Standard Webhooks:
+- `webhook-id`: the event id, the same on every retry, so receivers can deduplicate.
+- `webhook-timestamp`: Unix seconds.
+- `webhook-signature`: `v1,<base64 HMAC-SHA256 of "id.timestamp.body">`, keyed with the base64-decoded part of the `whsec_` secret.
+
+Receivers should reject timestamps more than 5 minutes from their clock and compare signatures in constant time. Delivery is at-least-once. Any non-2xx response, timeout or connection error is retried with the same `webhook-id` until attempts run out, and redirects are never followed.
 
 **Using colima.** Testcontainers does not read Docker contexts, so it needs two settings:
 
@@ -108,14 +155,15 @@ Homebrew's `docker-compose` and `docker-buildx` plugins also need `"cliPluginsEx
 - [ ] Phase 3: Build, one milestone at a time
   - [x] M0: build skeleton and local stack
   - [x] M1: engine happy path
-  - [ ] M2: webhook path end to end
-  - [ ] M3 to M8: see [docs/plan.md](docs/plan.md)
+  - [x] M2: webhook path end to end
+  - [ ] M3: engine reliability
+  - [ ] M4 to M8: see [docs/plan.md](docs/plan.md)
 
 ## Documentation
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0020 accepted)
+- [Architecture decision records](docs/adr/) (0002 to 0021 accepted)
 - [Build plan](docs/plan.md)
 - [Learning notes](docs/learning-notes.md)
 

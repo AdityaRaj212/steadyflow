@@ -70,7 +70,7 @@ class ApplicationStartupIT {
             }
 
             HttpResponse<String> health = get(context, "/actuator/health");
-            assertThat(health.statusCode()).isEqualTo(200);
+            assertThat(health.statusCode()).as("health response: %s", health.body()).isEqualTo(200);
             assertThat(health.body()).contains("\"status\":\"UP\"");
         }
     }

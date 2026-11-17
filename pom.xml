@@ -44,6 +44,11 @@
                 <artifactId>engine-worker</artifactId>
                 <version>${project.version}</version>
             </dependency>
+            <dependency>
+                <groupId>dev.adityaraj.steadyflow</groupId>
+                <artifactId>chaos</artifactId>
+                <version>${project.version}</version>
+            </dependency>
         </dependencies>
     </dependencyManagement>
 </project>

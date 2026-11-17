@@ -1,0 +1,158 @@
+package dev.adityaraj.steadyflow.webhook.testing;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+
+import dev.adityaraj.steadyflow.chaos.receiver.TestReceiver;
+import dev.adityaraj.steadyflow.webhook.SteadyflowApplication;
+import dev.adityaraj.steadyflow.webhook.auth.ApiKeys;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+/**
+ * One running application (api and worker roles), one PostgreSQL 18 container and one test receiver,
+ * shared by every webhook integration test in the JVM. Tests isolate themselves by creating their own
+ * tenants and receiver endpoint names rather than truncating tables under a running worker.
+ */
+public final class WebhookTestApp {
+
+    public static final String OPERATOR_KEY = "operator-key-for-tests-" + UUID.randomUUID();
+
+    /** A response with its parsed JSON body (or null when the body is empty). */
+    public record Reply(int status, JsonNode json, String body) {
+    }
+
+    private static WebhookTestApp instance;
+
+    public final ConfigurableApplicationContext context;
+    public final TestReceiver receiver;
+    public final JdbcClient jdbc;
+    private final PostgreSQLContainer postgres;
+    private final URI base;
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final JsonMapper json = JsonMapper.builder().build();
+
+    private WebhookTestApp() {
+        // Keep in step with deploy/docker-compose.yml.
+        postgres = new PostgreSQLContainer("postgres:18.7");
+        postgres.start();
+        receiver = TestReceiver.start(0, Clock.systemUTC(), Duration.ofMinutes(5), Duration.ofSeconds(30));
+        String operatorHash = HexFormat.of().formatHex(ApiKeys.sha256(OPERATOR_KEY));
+        // Command-line arguments outrank application.yaml (see ApplicationStartupIT).
+        context = new SpringApplicationBuilder(SteadyflowApplication.class).run(
+                "--server.port=0",
+                "--steadyflow.roles=api,worker",
+                "--spring.datasource.url=" + postgres.getJdbcUrl(),
+                "--spring.datasource.username=" + postgres.getUsername(),
+                "--spring.datasource.password=" + postgres.getPassword(),
+                "--steadyflow.operator.key-hash=" + operatorHash,
+                // Fast enough for tests to watch retries happen.
+                "--steadyflow.engine.retry.base=200ms",
+                "--steadyflow.engine.retry.max-attempts=3",
+                "--steadyflow.worker.poll-interval-min=20ms",
+                "--steadyflow.worker.poll-interval-max=100ms",
+                "--steadyflow.http.request-timeout=2s");
+        jdbc = context.getBean(JdbcClient.class);
+        base = URI.create("http://localhost:" + context.getEnvironment().getRequiredProperty("local.server.port"));
+        Runtime.getRuntime().addShutdownHook(new Thread(this::close));
+    }
+
+    public static synchronized WebhookTestApp get() {
+        if (instance == null) {
+            instance = new WebhookTestApp();
+        }
+        return instance;
+    }
+
+    /** Creates a tenant through the operator API and returns its first API key. */
+    public String newTenant(String name) {
+        Reply reply = send("POST", "/admin/v1/tenants", OPERATOR_KEY, Map.of(), "{\"name\":\"" + name + "\"}");
+        if (reply.status() != 201) {
+            throw new AssertionError("tenant creation failed: " + reply);
+        }
+        return reply.json().get("api_key").asString();
+    }
+
+    /** Creates an endpoint pointing at the test receiver under {@code receiverName}, and configures its secret there. */
+    public UUID newReceiverEndpoint(String apiKey, String receiverName, List<String> eventTypes) {
+        Reply reply = createEndpoint(apiKey, receiver.url(receiverName), eventTypes);
+        if (reply.status() != 201) {
+            throw new AssertionError("endpoint creation failed: " + reply);
+        }
+        receiver.setSecret(receiverName, reply.json().get("secret").asString());
+        return UUID.fromString(reply.json().get("id").asString());
+    }
+
+    public Reply createEndpoint(String apiKey, String url, List<String> eventTypes) {
+        String types = String.join(",", eventTypes.stream().map(t -> "\"" + t + "\"").toList());
+        return send("POST", "/v1/endpoints", apiKey, Map.of(), "{\"url\":\"" + url + "\",\"event_types\":[" + types + "]}");
+    }
+
+    public Reply postEvent(String apiKey, String idempotencyKey, String eventType, String body) {
+        return send("POST", "/v1/events", apiKey, Map.of("Idempotency-Key", idempotencyKey, "Event-Type", eventType), body);
+    }
+
+    public Reply get(String path, String apiKey) {
+        return send("GET", path, apiKey, Map.of(), null);
+    }
+
+    public Reply send(String method, String path, String bearer, Map<String, String> headers, String body) {
+        return sendBytes(method, path, bearer, headers, body == null ? null : body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    public Reply sendBytes(String method, String path, String bearer, Map<String, String> headers, byte[] body) {
+        HttpRequest.Builder request = HttpRequest.newBuilder(base.resolve(path)).timeout(Duration.ofSeconds(10))
+                .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
+        if (bearer != null) {
+            request.header("Authorization", "Bearer " + bearer);
+        }
+        if (body != null) {
+            request.header("Content-Type", "application/json");
+        }
+        headers.forEach(request::header);
+        try {
+            HttpResponse<String> response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+            String text = response.body();
+            JsonNode node = text == null || text.isBlank() ? null : json.readTree(text);
+            return new Reply(response.statusCode(), node, text);
+        } catch (Exception e) {
+            throw new AssertionError(method + " " + path + " failed", e);
+        }
+    }
+
+    /** Polls until the condition holds, failing after the timeout. Hand-written instead of adding Awaitility. */
+    public static void await(String what, Duration timeout, BooleanSupplier condition) {
+        Instant deadline = Instant.now().plus(timeout);
+        while (!condition.getAsBoolean()) {
+            if (Instant.now().isAfter(deadline)) {
+                throw new AssertionError("timed out after " + timeout + " waiting for " + what);
+            }
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("interrupted waiting for " + what, e);
+            }
+        }
+    }
+
+    private void close() {
+        context.close();
+        receiver.close();
+        postgres.stop();
+    }
+}

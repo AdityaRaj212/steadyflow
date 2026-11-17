@@ -61,3 +61,48 @@ Concepts I picked up while building steadyflow, one section per milestone, in my
 **Library, not framework.** `engine-core` and `engine-worker` depend only on `spring-jdbc` and `spring-tx`. They know nothing about Spring Boot, `@ConfigurationProperties` or beans. The application binds `steadyflow.engine.*` and `steadyflow.worker.*` into plain records and constructs the engine objects itself in `EngineConfig` and `WorkerConfig`. A custom `@ConditionalOnRole(WORKER)` keeps the `Worker` out of API-only processes, and a `SmartLifecycle` starts it after the context is ready and stops it on shutdown.
 
 **The host JDK is not the runtime image.** Every test passed, then both worker containers crash-looped in Compose: `RandomGenerator.getDefault()` wants the `L32X64MixRandom` algorithm from the `jdk.random` module, which the Temurin *JRE* image doesn't include, while the host *JDK* does. `ThreadLocalRandom` (in `java.base`) does the job. The lesson is the smoke run itself: integration tests prove the code, but only starting the real image proves the deployment. I'll keep `docker compose up` as part of every milestone's acceptance.
+
+## M2. Webhook path end to end
+
+**The body is bytes, not an object.** The ingest controller reads the raw request body instead of binding it to a Java object, and `event.payload` is `bytea`, not `jsonb`. The signature covers exact bytes, so if I parsed and re-serialised the JSON, key order or whitespace could change and the receiver's check would fail. I still parse the body once, to reject anything that isn't a single JSON document, and then throw the parsed tree away. The event type travels in an `Event-Type` header for the same reason: wrapping the body in an envelope would mean re-serialising it.
+
+**A size cap that can't be bypassed.** `BoundedBody` rejects a `Content-Length` over 256 KB without reading anything, and otherwise reads at most 256 KB + 1 bytes. That one extra byte is how I tell "exactly at the limit" (accepted) from "over it" (413). A chunked request has no `Content-Length`, which is why the read itself has to be bounded and not just the header check.
+
+**Idempotent ingest, in three outcomes.** `INSERT ... ON CONFLICT ON CONSTRAINT event_idempotent DO NOTHING` either inserts the event or reports that the key was already used. If it was used, I compare a SHA-256 over the event type and the exact body:
+- equal hashes mean a genuine retry, so the caller gets the original event id;
+- different hashes mean the key was reused for a different request, so the caller gets 409.
+
+If two identical requests race, the second `INSERT` waits on the unique index until the first commits, then sees the conflict. So exactly one event exists, without any locking code of mine.
+
+**Fan-out is the outbox.** In one `@Transactional` method, ingest inserts the event. Then, for each subscribed endpoint, it calls `engine.start(...)` (which joins the transaction) and inserts the delivery row. Event, deliveries, workflow runs and first tasks commit together or not at all, and only then does the client get 202. The engine stays ignorant of webhooks: it gets an opaque `partition_key` (the tenant id) and opaque JSON input (`{"delivery_id": ...}`).
+
+**The delivery step, and where each write goes:**
+1. Read the delivery, event and endpoint in one query, plus the current secrets. No transaction is needed for reads.
+2. Insert the `delivery_attempt` row on its own, in autocommit mode, *before* the HTTP call. If the worker dies mid-call, the row remains with no outcome: the honest "it happened, result unknown".
+3. Sign and POST with no connection held.
+4. Return the result with a completion hook. The hook fills in the attempt's status, duration and response snippet and sets `delivery.status`, inside the engine's fenced transaction. A stale worker's hook rolls back with its result, so the delivery log can never claim something the engine didn't record.
+
+**Standard Webhooks signing.** Signed content is `id.timestamp.body`, HMAC-SHA256, base64, prefixed `v1,`. The key is the base64-decoded part of `whsec_...`, not the text itself. Including the timestamp in the signed content stops an attacker changing it, so receivers can reject old captured requests. Including the id lets them deduplicate. I tested against the spec's reference vector, and recomputed that vector myself with `openssl` before trusting it.
+
+**The receiver checks the signer, not the signer itself.** The test receiver in `chaos` has its own HMAC code and knows nothing about steadyflow's classes. If the tests verified signatures with the same code that made them, a wrong separator would pass everywhere. I checked this by breaking the signer on purpose: the reference-vector tests failed, and the end-to-end tests timed out because the receiver rejected every request.
+
+**API keys: a fast hash is enough here.** A key is `sf_<key id>_<secret>`. The key id is public and indexed, and I store only the SHA-256 of the secret. Slow hashes like bcrypt exist to make guessing human passwords expensive, but a 32-byte random secret can't be guessed, so a fast hash loses nothing and keeps authentication cheap. Comparison uses `MessageDigest.isEqual` (constant time). The secret is checked *before* the key's state, so without the secret a caller can't learn whether a key is revoked or a tenant suspended.
+
+**404, not 403, for another tenant's data.** Every query takes the tenant id from the authenticated key, never from the request. Another tenant's endpoint simply isn't found by `WHERE id = ? AND tenant_id = ?`, so the API can't even confirm that an id exists.
+
+**Soft delete keeps history honest.** Deleting an endpoint sets `deleted_at`. The delivery log still refers to the endpoint, and an in-flight delivery to it fails cleanly ("endpoint deleted") instead of hitting a missing row.
+
+**JDBC details worth remembering:**
+- Named parameters expand a Java collection into an `IN (...)` list, so a PostgreSQL `text[]` needs a real SQL array (`connection.createArrayOf`).
+- Optional filters such as `CAST(:status AS text) IS NULL OR status = :status` need the `CAST`, because PostgreSQL can't infer the type of a parameter that is null.
+- PostgreSQL `text` can't hold a NUL character, so a receiver's response bytes are cleaned before they're stored.
+
+**The HTTP client is deliberately boring.** One shared JDK `HttpClient`:
+- a connect timeout, and a request timeout on every request (without one it waits forever);
+- `Redirect.NEVER` stated explicitly: following a redirect would send the payload somewhere the tenant never registered, and would get past the SSRF checks coming in M4;
+- HTTP/1.1, because with HTTP/2 the JDK client tries an upgrade on every cleartext request;
+- only the first 1 KB of a response is read.
+
+**Smoke test with Compose.** `deploy/e2e-smoke.sh` runs the acceptance story with curl and jq against the real containers. The operator key is never stored on the server: Compose passes only its SHA-256 in `STEADYFLOW_OPERATOR_KEY_HASH`. Every `docker compose` command, even `ps`, re-reads the Compose file and needs every variable it requires.
+
+**Unique tenant names, and why `ON CONFLICT` beats catching the error (ADR 0021).** Testing in Postman showed the same tenant name could be created twice, which confuses the operator, and a retried create would leave an orphaned tenant whose key nobody has. Now a unique index on `lower(name)` makes names unique ignoring case, and the service strips surrounding spaces first. The insert says `ON CONFLICT ((lower(name))) DO NOTHING RETURNING ...`: no row back means the name is taken, and the service answers 409 before generating a key. I could have caught the unique-violation exception instead, but in PostgreSQL an error aborts the whole transaction, so nothing else could run in it. Two simultaneous creates with the same name are safe: the second insert waits on the index until the first commits, then does nothing.

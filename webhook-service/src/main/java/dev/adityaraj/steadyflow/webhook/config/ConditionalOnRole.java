@@ -16,7 +16,7 @@ import org.springframework.core.type.AnnotatedTypeMetadata;
 @Target({ElementType.TYPE, ElementType.METHOD})
 @Retention(RetentionPolicy.RUNTIME)
 @Conditional(ConditionalOnRole.OnRoleCondition.class)
-@interface ConditionalOnRole {
+public @interface ConditionalOnRole {
 
     Role value();
 
