@@ -1,9 +1,12 @@
 package dev.adityaraj.steadyflow.engine.testing;
 
 import java.time.Duration;
+import java.util.Random;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
+import dev.adityaraj.steadyflow.engine.Backoff;
 import dev.adityaraj.steadyflow.engine.EngineSchema;
 import dev.adityaraj.steadyflow.engine.StepProcessor;
 import dev.adityaraj.steadyflow.engine.WorkflowEngine;
@@ -69,7 +72,17 @@ public final class EngineTestDatabase implements AutoCloseable {
     }
 
     public StepProcessor processor(WorkflowRegistry registry, String workerId) {
-        return new StepProcessor(registry, workflows, steps, tasks, transaction, SETTINGS, workerId);
+        return processor(registry, workerId, SETTINGS);
+    }
+
+    public StepProcessor processor(WorkflowRegistry registry, String workerId, EngineSettings settings) {
+        return new StepProcessor(registry, workflows, steps, tasks, transaction, settings, new Backoff(new Random()),
+                workerId);
+    }
+
+    /** Live pool statistics, for tests that need to know whether threads waited for a connection. */
+    public HikariPoolMXBean pool() {
+        return dataSource.getHikariPoolMXBean();
     }
 
     public void reset() {

@@ -390,6 +390,8 @@ The retry's due time is the task's `run_at`, so it is stored durably and survive
 
 When a step fails permanently and there is nothing to compensate, the workflow becomes `DEAD_LETTERED` and its task is deleted. The dead-letter queue is not a separate table: it is the set of workflows in that status. The engine offers list, inspect (all steps and attempts) and requeue. Requeue sets the workflow back to `RUNNING` and inserts a fresh task for the failed step with its attempt count reset. Tenants reach this through the webhook API (section 6.1).
 
+> **Changed in Phase 3 (2026-11-18).** Requeue resets the step's retry *budget*, not its attempt numbers: attempts carry on from where they stopped, and the limit counts attempts since the last requeue. [ADR 0022](adr/0022-requeue-resets-the-retry-budget-not-attempt-numbers.md) is the record.
+
 ### 5.5 Workflow states
 
 ```mermaid

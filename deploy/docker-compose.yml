@@ -59,6 +59,9 @@ services:
     environment:
       <<: *app-env
       STEADYFLOW_ROLES: worker
+    # Docker waits this long after SIGTERM before SIGKILL. It must exceed the worker's shutdown-grace (20s)
+    # plus release-timeout (5s), or unfinished tasks wait out their leases instead of being returned (S-6).
+    stop_grace_period: 30s
     deploy:
       replicas: 2
 

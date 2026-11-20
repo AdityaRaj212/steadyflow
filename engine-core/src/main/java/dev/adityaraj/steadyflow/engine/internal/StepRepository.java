@@ -120,6 +120,27 @@ public class StepRepository {
                 .update();
     }
 
+    /** Removes this claim's attempt row: used when the attempt is given back uncounted (Defer, shutdown). */
+    public void deleteAttempt(UUID workflowId, int stepIndex, int attempt) {
+        jdbc.sql("DELETE FROM engine.step_attempt WHERE workflow_id = :workflowId AND step_index = :stepIndex AND attempt = :attempt")
+                .param("workflowId", workflowId)
+                .param("stepIndex", stepIndex)
+                .param("attempt", attempt)
+                .update();
+    }
+
+    /** The highest attempt number recorded for a step, or 0 if it never ran. */
+    public int lastAttempt(UUID workflowId, int stepIndex) {
+        return jdbc.sql("""
+                SELECT COALESCE(max(attempt), 0) FROM engine.step_attempt
+                WHERE  workflow_id = :workflowId AND step_index = :stepIndex
+                """)
+                .param("workflowId", workflowId)
+                .param("stepIndex", stepIndex)
+                .query(Integer.class)
+                .single();
+    }
+
     public List<AttemptRow> attempts(UUID workflowId) {
         return jdbc.sql("""
                 SELECT step_index, attempt, worker_id, outcome, error, started_at, finished_at

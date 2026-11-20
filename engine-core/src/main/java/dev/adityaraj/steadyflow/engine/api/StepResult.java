@@ -45,7 +45,10 @@ public sealed interface StepResult {
         }
     }
 
-    /** "Not now, and not a failure." The attempt is not counted. Handled from milestone M3. */
+    /**
+     * "Not now, and not a failure", such as an endpoint whose circuit is open: run again at {@code until}.
+     * The attempt is not counted and leaves no attempt row.
+     */
     record Defer(Instant until) implements StepResult {
         public Defer {
             Objects.requireNonNull(until, "until");

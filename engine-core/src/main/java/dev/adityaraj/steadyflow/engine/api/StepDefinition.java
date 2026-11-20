@@ -9,7 +9,7 @@ import java.util.Objects;
  * @param name             unique within the workflow; used in logs and inspection
  * @param handler          the code to run
  * @param retryPolicy      how failures are retried
- * @param executionTimeout how long one attempt may run (enforced from milestone M3)
+ * @param executionTimeout how long one attempt may run before it is interrupted and treated as a Retry
  */
 public record StepDefinition(String name, StepHandler handler, RetryPolicy retryPolicy, Duration executionTimeout) {
 

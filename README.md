@@ -2,21 +2,29 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path) and M2 (webhook path end to end) are done.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) and M3 (engine reliability) are done.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
-- **Engine.** Workflows defined in Java as ordered steps, idempotent start, `SKIP LOCKED` claiming with leases and fencing tokens, fenced completion with completion hooks, and a worker runtime on virtual threads.
+- **Engine.** Workflows defined in Java as ordered steps, idempotent start, `SKIP LOCKED` claiming with leases and fencing tokens, fenced completion with completion hooks, and a worker runtime on virtual threads. Reliability (M3):
+  - batched heartbeats, which also interrupt a step early once its lease is lost;
+  - a per-step execution timeout;
+  - retries with capped exponential backoff and full jitter;
+  - Defer, which runs a step later without counting an attempt;
+  - a dead-letter queue with requeue;
+  - dead-lettering of a step whose worker dies on every attempt;
+  - graceful shutdown that returns unfinished tasks uncounted;
+  - result recording that is retried through a database outage until the lease runs out.
 - **Webhook service:**
   - an operator API that creates tenants and their first API key;
   - API-key authentication (only SHA-256 hashes are stored);
   - endpoint CRUD with event-type subscriptions;
   - `POST /v1/events` with idempotency keys, a 256 KB cap, and fan-out in the same transaction as the event;
   - delivery signed with the [Standard Webhooks](https://www.standardwebhooks.com/) scheme;
-  - a delivery log of every attempt.
+  - a delivery log of every attempt, and requeue of a dead-lettered delivery;
+  - 503, never an acknowledgement, while PostgreSQL is unavailable.
 
 Not built yet:
-- M3: retries with jitter (retries currently wait a fixed delay), heartbeats, timeouts and dead-letter requeue.
 - M4: circuit breaker, rate limiting, the outbound URL policy against SSRF, key revocation and expiry APIs, tenant suspension and secret rotation.
 
 Everything else under "Planned scope" is also still to be built. This README is updated as features are built and measured.
@@ -110,6 +118,10 @@ export OPERATOR_KEY=<the key whose SHA-256 you put in .env>
 deploy/e2e-smoke.sh         # needs curl and jq; ends with "PASS: event ... delivered, verified and logged"
 ```
 
+Watch M3's reliability behaviour happen, with a live view of the database. In one terminal, run
+`deploy/demo/watch.sh`. In another, run `deploy/demo/m3.sh` (crash, zombie, shutdown, retries, requeue,
+timeout and database outage). See [deploy/demo/README.md](deploy/demo/README.md).
+
 ### The API in brief
 
 Every route sends `Authorization: Bearer <key>`. JSON fields are snake_case.
@@ -122,15 +134,18 @@ Every route sends `Authorization: Bearer <key>`. JSON fields are snake_case.
 | `GET /v1/events/{id}`, `GET /v1/events/{id}/deliveries` | tenant | An event and its deliveries' statuses |
 | `GET /v1/deliveries?endpoint_id=&status=&from=&to=&limit=` | tenant | Search deliveries (`status`: `PENDING`, `RETRYING`, `DELIVERED`, `DEAD_LETTERED`) |
 | `GET /v1/deliveries/{id}`, `GET /v1/deliveries/{id}/attempts` | tenant | One delivery and its attempt log: HTTP status or error, duration, and the start of the response body |
+| `POST /v1/deliveries/{id}/requeue` | tenant | Requeue a `DEAD_LETTERED` delivery. Returns 202 with the delivery back in `PENDING`, and 409 for any other status. It gets `max-attempts` new attempts, and attempt numbers carry on (ADR 0022) |
 
-Another tenant's resources return 404. A missing, unknown, wrong, revoked or expired key gets 401, and a suspended tenant gets 403.
+Another tenant's resources return 404. A missing, unknown, wrong, revoked or expired key gets 401, and a suspended tenant gets 403. While PostgreSQL is unreachable, every route that needs it, authentication included, returns 503 and acknowledges nothing. Ingest is idempotent, so retrying with the same `Idempotency-Key` is safe.
+
+In the attempt log, `finished: false` means the outcome is unknown: the attempt is in flight, or its worker died or gave it back on shutdown. An attempt given back on shutdown doesn't count against `max-attempts`, so the next attempt reuses its number. Both rows stay, because the first request may have reached the receiver.
 
 **What receivers get.** Each delivery is a `POST` with the tenant's exact bytes and three headers, following Standard Webhooks:
 - `webhook-id`: the event id, the same on every retry, so receivers can deduplicate.
 - `webhook-timestamp`: Unix seconds.
 - `webhook-signature`: `v1,<base64 HMAC-SHA256 of "id.timestamp.body">`, keyed with the base64-decoded part of the `whsec_` secret.
 
-Receivers should reject timestamps more than 5 minutes from their clock and compare signatures in constant time. Delivery is at-least-once. Any non-2xx response, timeout or connection error is retried with the same `webhook-id` until attempts run out, and redirects are never followed.
+Receivers should reject timestamps more than 5 minutes from their clock and compare signatures in constant time. Delivery is at-least-once. Any non-2xx response, timeout or connection error is retried with the same `webhook-id` until attempts run out, and redirects are never followed. After attempt n fails, the next one waits a random time between 0 and `base × 2^(n-1)`, capped at `cap` (the `steadyflow.engine.retry.*` settings).
 
 **Using colima.** Testcontainers does not read Docker contexts, so it needs two settings:
 
@@ -156,14 +171,14 @@ Homebrew's `docker-compose` and `docker-buildx` plugins also need `"cliPluginsEx
   - [x] M0: build skeleton and local stack
   - [x] M1: engine happy path
   - [x] M2: webhook path end to end
-  - [ ] M3: engine reliability
+  - [x] M3: engine reliability
   - [ ] M4 to M8: see [docs/plan.md](docs/plan.md)
 
 ## Documentation
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0021 accepted)
+- [Architecture decision records](docs/adr/) (0002 to 0022 accepted)
 - [Build plan](docs/plan.md)
 - [Learning notes](docs/learning-notes.md)
 

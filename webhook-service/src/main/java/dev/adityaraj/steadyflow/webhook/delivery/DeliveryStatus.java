@@ -11,6 +11,8 @@ public enum DeliveryStatus {
             case COMPLETED -> DELIVERED;
             case RETRY_SCHEDULED -> RETRYING;
             case DEAD_LETTERED -> DEAD_LETTERED;
+            // A Defer carries no hook, so no hook is ever told DEFERRED.
+            case DEFERRED -> throw new IllegalArgumentException("no delivery status follows a deferral");
         };
     }
 }

@@ -3,12 +3,11 @@ package dev.adityaraj.steadyflow.engine.api;
 import java.time.Duration;
 
 /**
- * Per-step retry settings (ADR 0005). Milestone M1 uses only {@code maxAttempts} and {@code base}
- * (a fixed delay). Capped exponential backoff with full jitter arrives in M3.
+ * Per-step retry settings (ADR 0005): capped exponential backoff with full jitter, see {@code Backoff}.
  *
  * @param base        the delay before the first retry
  * @param cap         the largest delay
- * @param maxAttempts the total number of attempts, including the first
+ * @param maxAttempts the total number of attempts, including the first, counted since the last requeue
  */
 public record RetryPolicy(Duration base, Duration cap, int maxAttempts) {
 

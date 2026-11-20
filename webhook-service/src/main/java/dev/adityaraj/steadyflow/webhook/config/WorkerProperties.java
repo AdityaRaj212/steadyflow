@@ -12,9 +12,10 @@ public record WorkerProperties(
         @DefaultValue("64") int maxInFlight,
         @DefaultValue("100ms") Duration pollIntervalMin,
         @DefaultValue("2s") Duration pollIntervalMax,
-        @DefaultValue("20s") Duration shutdownGrace) {
+        @DefaultValue("20s") Duration shutdownGrace,
+        @DefaultValue("5s") Duration releaseTimeout) {
 
     public WorkerSettings toSettings() {
-        return new WorkerSettings(maxInFlight, pollIntervalMin, pollIntervalMax, shutdownGrace);
+        return new WorkerSettings(maxInFlight, pollIntervalMin, pollIntervalMax, shutdownGrace, releaseTimeout);
     }
 }

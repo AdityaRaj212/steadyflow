@@ -8,9 +8,11 @@ import java.time.Duration;
  * @param maxInFlight     how many steps one worker runs at once; the claim asks for at most the free slots
  * @param pollIntervalMin the pause after an empty claim, before polling again
  * @param pollIntervalMax the pause grows (doubling) up to this while the worker stays idle
- * @param shutdownGrace   how long {@link Worker#stop()} waits for in-flight steps
+ * @param shutdownGrace   how long {@link Worker#stop()} lets in-flight steps finish before returning them
+ * @param releaseTimeout  how long {@link Worker#stop()} then waits for unfinished tasks to be returned
  */
-public record WorkerSettings(int maxInFlight, Duration pollIntervalMin, Duration pollIntervalMax, Duration shutdownGrace) {
+public record WorkerSettings(int maxInFlight, Duration pollIntervalMin, Duration pollIntervalMax, Duration shutdownGrace,
+                             Duration releaseTimeout) {
 
     public WorkerSettings {
         if (maxInFlight < 1) {
@@ -24,6 +26,9 @@ public record WorkerSettings(int maxInFlight, Duration pollIntervalMin, Duration
         }
         if (shutdownGrace.isNegative()) {
             throw new IllegalArgumentException("shutdownGrace must not be negative, was " + shutdownGrace);
+        }
+        if (releaseTimeout.isNegative()) {
+            throw new IllegalArgumentException("releaseTimeout must not be negative, was " + releaseTimeout);
         }
     }
 }

@@ -7,6 +7,10 @@ spring:
     url: jdbc:postgresql://localhost:5432/steadyflow
     username: steadyflow
     # No password here: set SPRING_DATASOURCE_PASSWORD. Secrets are never committed.
+    hikari:
+      # Milliseconds a request waits for a pooled connection before failing. HikariCP's default is 30000;
+      # during an outage we'd rather answer 503 quickly (S-7). HikariCP takes a plain number here, not "5s".
+      connection-timeout: 5000
   # spring.flyway.* is ignored: migrations are wired in SchemaMigrationConfig.
   jackson:
     # JSON fields are snake_case (event_id, endpoint_id), matching the query parameters.
@@ -18,11 +22,12 @@ steadyflow:
   # Engine settings (design.md section 10). Durations use Spring's format: 30s, 500ms, 5m.
   engine:
     lease-duration: 30s          # how long a claim keeps a task away from other workers
-    step-execution-timeout: 60s  # default per-step limit (enforced from milestone M3)
+    step-execution-timeout: 60s  # default per-step limit; an attempt that runs longer is interrupted and retried
+    # Before attempt n+1 the delay is random in [0, min(cap, base * 2^(n-1))] (ADR 0005, full jitter).
     retry:
       base: 1s
       cap: 5m
-      max-attempts: 8
+      max-attempts: 8            # attempts since the last requeue
   # Operator API (ADR 0008): the hex SHA-256 of the operator key, never the key itself.
   # Set STEADYFLOW_OPERATOR_KEY_HASH. Unset means /admin/v1 rejects every request.
   operator:
@@ -39,7 +44,8 @@ steadyflow:
     max-in-flight: 64
     poll-interval-min: 100ms
     poll-interval-max: 2s
-    shutdown-grace: 20s
+    shutdown-grace: 20s          # on SIGTERM, how long in-flight steps may finish
+    release-timeout: 5s          # then, how long to wait while unfinished tasks are returned to the queue
 
 management:
   endpoints:

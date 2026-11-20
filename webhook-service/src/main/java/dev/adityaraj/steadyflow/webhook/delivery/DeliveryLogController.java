@@ -9,14 +9,20 @@ import dev.adityaraj.steadyflow.webhook.api.NotFoundException;
 import dev.adityaraj.steadyflow.webhook.auth.ApiKeyFilter;
 import dev.adityaraj.steadyflow.webhook.config.ConditionalOnRole;
 import dev.adityaraj.steadyflow.webhook.config.Role;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
-/** The delivery log (F-18): deliveries by endpoint, status and time, and each delivery's attempts. */
+/**
+ * The delivery log (F-18): deliveries by endpoint, status and time, and each delivery's attempts. Also the
+ * one action on a delivery: requeueing it from the dead-letter queue (F-5).
+ */
 @RestController
 @RequestMapping("/v1/deliveries")
 @ConditionalOnRole(Role.API)
@@ -39,9 +45,11 @@ public class DeliveryLogController {
     private static final int MAX_LIMIT = 500;
 
     private final DeliveryRepository deliveries;
+    private final RequeueService requeue;
 
-    DeliveryLogController(DeliveryRepository deliveries) {
+    DeliveryLogController(DeliveryRepository deliveries, RequeueService requeue) {
         this.deliveries = deliveries;
+        this.requeue = requeue;
     }
 
     @GetMapping
@@ -70,5 +78,12 @@ public class DeliveryLogController {
                 .map(a -> new AttemptResponse(a.attemptNo(), a.startedAt(), a.durationMs() != null, a.durationMs(),
                         a.httpStatus(), a.error(), a.responseSnippet()))
                 .toList();
+    }
+
+    /** 202: the delivery is PENDING again and a worker will pick it up; its outcome comes later. */
+    @PostMapping("/{id}/requeue")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    DeliveryResponse requeue(@RequestAttribute(ApiKeyFilter.TENANT_ID) UUID tenantId, @PathVariable UUID id) {
+        return DeliveryResponse.of(requeue.requeue(tenantId, id));
     }
 }

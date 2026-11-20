@@ -7,5 +7,10 @@ public enum Decision {
     /** The step will run again later. */
     RETRY_SCHEDULED,
     /** The step failed permanently and the workflow is dead-lettered. */
-    DEAD_LETTERED
+    DEAD_LETTERED,
+    /**
+     * The step asked to run later ({@link StepResult.Defer}); the attempt was not counted. Never passed to a
+     * hook, because a Defer carries none.
+     */
+    DEFERRED
 }

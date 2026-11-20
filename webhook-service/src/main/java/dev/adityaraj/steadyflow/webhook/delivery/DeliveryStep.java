@@ -91,11 +91,21 @@ public class DeliveryStep implements StepHandler {
             log.warn("delivery attempt failed: error=" + error + " ms=" + ms + " " + ids(target, context));
             return StepResult.retry(error).withHook(finish(target, context, attemptId, ms, null, error, null));
         } catch (InterruptedException e) {
-            // The worker is shutting down. Keep the interrupt visible and let the attempt be retried.
+            // The engine interrupts a step that overran its timeout, lost its lease, or is being returned on
+            // shutdown. In each case the engine ignores what we return, so just keep the interrupt visible.
             Thread.currentThread().interrupt();
             int ms = elapsedMs(started);
             return StepResult.retry("interrupted").withHook(finish(target, context, attemptId, ms, null, "interrupted", null));
         }
+    }
+
+    /** S-11: every attempt's worker died or lost its lease, so the engine dead-lettered without a result. */
+    @Override
+    public void onAttemptsExhaustedWithoutResult(StepContext context) {
+        UUID deliveryId = DeliveryInput.parse(context.input());
+        deliveries.setStatus(deliveryId, DeliveryStatus.DEAD_LETTERED);
+        log.warn("delivery dead-lettered, no attempt reported back: delivery=" + deliveryId
+                + " workflow=" + context.workflowId() + " attempt=" + context.attempt());
     }
 
     private CompletionHook finish(DeliveryRepository.Target target, StepContext context, long attemptId, int ms,

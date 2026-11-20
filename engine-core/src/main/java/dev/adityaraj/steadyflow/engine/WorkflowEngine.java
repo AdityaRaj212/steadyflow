@@ -7,8 +7,10 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
+import dev.adityaraj.steadyflow.engine.api.StepStatus;
 import dev.adityaraj.steadyflow.engine.api.WorkflowDefinition;
 import dev.adityaraj.steadyflow.engine.api.WorkflowRegistry;
+import dev.adityaraj.steadyflow.engine.api.WorkflowStatus;
 import dev.adityaraj.steadyflow.engine.api.WorkflowView;
 import dev.adityaraj.steadyflow.engine.internal.StepRepository;
 import dev.adityaraj.steadyflow.engine.internal.TaskKind;
@@ -18,13 +20,21 @@ import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** The engine's front door for callers: start a workflow and inspect one. */
+/** The engine's front door for callers: start a workflow, inspect one, and requeue a dead-lettered one. */
 public class WorkflowEngine {
 
     private static final Log log = LogFactory.getLog(WorkflowEngine.class);
 
     /** @param created false if a run with this type and key already existed; {@code workflowId} is then that run's */
     public record StartResult(UUID workflowId, boolean created) {
+    }
+
+    /** What {@link #requeue} did. */
+    public enum RequeueResult {
+        REQUEUED,
+        NOT_FOUND,
+        /** The run exists but is not dead-lettered, so there is nothing to requeue. */
+        NOT_DEAD_LETTERED
     }
 
     private final WorkflowRegistry registry;
@@ -63,6 +73,34 @@ public class WorkflowEngine {
             tasks.insert(id, 0, TaskKind.EXECUTE, partitionKey);
             log.info("workflow started: type=" + workflowType + " workflow=" + id + " partition=" + partitionKey);
             return new StartResult(id, true);
+        });
+    }
+
+    /**
+     * Requeues a dead-lettered run (F-5, design.md section 5.4): back to RUNNING, with a new task for the step
+     * that failed. The step gets a fresh retry budget, while attempt numbers carry on from where they stopped.
+     *
+     * <p>Joins the caller's transaction if one is open, like {@link #start}, so a caller can reset its own
+     * rows atomically. Requeueing twice is safe: the second call finds the run RUNNING and changes nothing.
+     */
+    public RequeueResult requeue(UUID workflowId) {
+        return transaction.execute(status -> {
+            Optional<WorkflowRepository.WorkflowRow> found = workflows.find(workflowId);
+            if (found.isEmpty()) {
+                return RequeueResult.NOT_FOUND;
+            }
+            // Conditional on the current status, so concurrent requeues serialise on the row and only one wins.
+            if (!workflows.transition(workflowId, WorkflowStatus.DEAD_LETTERED, WorkflowStatus.RUNNING)) {
+                return RequeueResult.NOT_DEAD_LETTERED;
+            }
+            WorkflowRepository.WorkflowRow run = found.get();
+            int step = run.currentStep();
+            int lastAttempt = steps.lastAttempt(workflowId, step);
+            steps.setStatus(workflowId, step, StepStatus.PENDING);
+            tasks.insertRequeued(workflowId, step, TaskKind.EXECUTE, run.partitionKey(), lastAttempt);
+            log.info("workflow requeued: workflow=" + workflowId + " type=" + run.workflowType() + " step=" + step
+                    + " lastAttempt=" + lastAttempt);
+            return RequeueResult.REQUEUED;
         });
     }
 

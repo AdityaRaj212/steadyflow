@@ -6,15 +6,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
+import dev.adityaraj.steadyflow.engine.Backoff;
+import dev.adityaraj.steadyflow.engine.Lease;
 import dev.adityaraj.steadyflow.engine.StepProcessor;
 import dev.adityaraj.steadyflow.engine.WorkflowEngine;
 import dev.adityaraj.steadyflow.engine.api.Decision;
 import dev.adityaraj.steadyflow.engine.api.StepHandler;
-import dev.adityaraj.steadyflow.engine.internal.ClaimedTask;
 import dev.adityaraj.steadyflow.engine.api.StepDefinition;
 import dev.adityaraj.steadyflow.engine.api.StepResult;
 import dev.adityaraj.steadyflow.engine.api.StepStatus;
@@ -32,7 +34,7 @@ import org.junit.jupiter.api.Test;
 class WorkerIT {
 
     private static final WorkerSettings WORKER_SETTINGS =
-            new WorkerSettings(4, Duration.ofMillis(20), Duration.ofMillis(200), Duration.ofSeconds(5));
+            new WorkerSettings(4, Duration.ofMillis(20), Duration.ofMillis(200), Duration.ofSeconds(5), Duration.ofSeconds(5));
     private static EngineTestDatabase db;
 
     @BeforeAll
@@ -119,20 +121,21 @@ class WorkerIT {
         private final Set<String> seen;
 
         ObservingProcessor(EngineTestDatabase db, WorkflowRegistry registry, String id, Set<String> seen) {
-            super(registry, db.workflows, db.steps, db.tasks, db.transaction, EngineTestDatabase.SETTINGS, id);
+            super(registry, db.workflows, db.steps, db.tasks, db.transaction, EngineTestDatabase.SETTINGS,
+                    new Backoff(new Random()), id);
             this.id = id;
             this.seen = seen;
         }
 
         @Override
-        public Optional<Decision> process(ClaimedTask task) {
+        public Optional<Decision> process(Lease lease) {
             seen.add(id);
             try {
                 Thread.sleep(5);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            return super.process(task);
+            return super.process(lease);
         }
     }
 

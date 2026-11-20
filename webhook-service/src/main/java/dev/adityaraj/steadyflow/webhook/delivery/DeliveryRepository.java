@@ -76,6 +76,15 @@ public class DeliveryRepository {
                 .optional();
     }
 
+    /** The engine run behind a tenant's delivery, if the delivery is theirs. */
+    Optional<UUID> workflowId(UUID tenantId, UUID deliveryId) {
+        return jdbc.sql("SELECT workflow_id FROM webhook.delivery WHERE id = :id AND tenant_id = :tenantId")
+                .param("id", deliveryId)
+                .param("tenantId", tenantId)
+                .query(UUID.class)
+                .optional();
+    }
+
     void setStatus(UUID deliveryId, DeliveryStatus status) {
         jdbc.sql("UPDATE webhook.delivery SET status = :status, updated_at = now() WHERE id = :id")
                 .param("id", deliveryId)

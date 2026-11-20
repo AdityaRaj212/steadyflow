@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
+import dev.adityaraj.steadyflow.engine.DatabaseFailures;
 import dev.adityaraj.steadyflow.webhook.config.ConditionalOnRole;
 import dev.adityaraj.steadyflow.webhook.config.Role;
 import jakarta.servlet.FilterChain;
@@ -51,7 +52,20 @@ public class ApiKeyFilter extends OncePerRequestFilter {
                 return;
             }
         } else if (path.startsWith("/v1/") || path.equals("/v1")) {
-            switch (authenticator.authenticateTenant(authorization)) {
+            Authenticator.Result result;
+            try {
+                result = authenticator.authenticateTenant(authorization);
+            } catch (RuntimeException e) {
+                // This runs before Spring MVC, so ApiExceptionHandler can't map the error. Same rule here (S-7).
+                if (!DatabaseFailures.isTransient(e)) {
+                    throw e;
+                }
+                log.warn("authentication failed, database unavailable: " + e.getMessage());
+                reject(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "service_unavailable",
+                        "the database is unavailable, retry later");
+                return;
+            }
+            switch (result) {
                 case Authenticator.Result.Tenant tenant -> request.setAttribute(TENANT_ID, tenant.tenantId());
                 case Authenticator.Result.Unauthenticated u -> {
                     reject(response, HttpServletResponse.SC_UNAUTHORIZED, "unauthenticated", "a valid API key is required");

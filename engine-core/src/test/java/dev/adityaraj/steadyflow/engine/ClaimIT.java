@@ -102,7 +102,9 @@ class ClaimIT {
 
         List<ClaimedTask> claimed = db.tasks.claim("w", 2, Duration.ofMinutes(1));
 
-        assertThat(claimed).extracting(ClaimedTask::workflowId).containsExactly(second, first);
+        // The two oldest are the ones claimed. UPDATE ... RETURNING promises no row order, and a batch's tasks
+        // run concurrently anyway, so only membership is checked.
+        assertThat(claimed).extracting(ClaimedTask::workflowId).containsExactlyInAnyOrder(second, first);
         assertThat(claimed).allSatisfy(task -> {
             assertThat(task.kind()).isEqualTo(TaskKind.EXECUTE);
             assertThat(task.partitionKey()).isEqualTo("a");

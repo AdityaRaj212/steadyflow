@@ -94,6 +94,15 @@ public class WorkflowRepository {
                 .update();
     }
 
+    /** Moves the run from {@code from} to {@code to}. Returns false if it was not in {@code from}. */
+    public boolean transition(UUID id, WorkflowStatus from, WorkflowStatus to) {
+        return jdbc.sql("UPDATE engine.workflow_run SET status = :to, updated_at = now() WHERE id = :id AND status = :from")
+                .param("to", to.name())
+                .param("from", from.name())
+                .param("id", id)
+                .update() == 1;
+    }
+
     public void setStatus(UUID id, WorkflowStatus status) {
         jdbc.sql("UPDATE engine.workflow_run SET status = :status, updated_at = now() WHERE id = :id")
                 .param("status", status.name())

@@ -3,8 +3,10 @@ package dev.adityaraj.steadyflow.webhook.config;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.HexFormat;
+import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 
+import dev.adityaraj.steadyflow.engine.Backoff;
 import dev.adityaraj.steadyflow.engine.StepProcessor;
 import dev.adityaraj.steadyflow.engine.api.WorkflowRegistry;
 import dev.adityaraj.steadyflow.engine.internal.StepRepository;
@@ -41,8 +43,9 @@ class WorkerConfig {
     StepProcessor stepProcessor(WorkflowRegistry registry, WorkflowRepository workflows, StepRepository steps,
                                 TaskRepository tasks, TransactionTemplate engineTransactionTemplate,
                                 EngineProperties engineProperties, String workerId) {
+        // java.util.Random is thread-safe, and the backoff only needs spread, not unpredictability.
         return new StepProcessor(registry, workflows, steps, tasks, engineTransactionTemplate,
-                engineProperties.toSettings(), workerId);
+                engineProperties.toSettings(), new Backoff(new Random()), workerId);
     }
 
     @Bean
