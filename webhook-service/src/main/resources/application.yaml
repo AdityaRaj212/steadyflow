@@ -23,6 +23,7 @@ steadyflow:
   engine:
     lease-duration: 30s          # how long a claim keeps a task away from other workers
     step-execution-timeout: 60s  # default per-step limit; an attempt that runs longer is interrupted and retried
+    interrupt-grace: 1s          # then, how long to wait for the interrupted step's own result (ADR 0023)
     # Before attempt n+1 the delay is random in [0, min(cap, base * 2^(n-1))] (ADR 0005, full jitter).
     retry:
       base: 1s

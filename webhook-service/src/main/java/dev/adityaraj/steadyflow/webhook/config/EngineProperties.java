@@ -12,7 +12,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 public record EngineProperties(
         @DefaultValue("30s") Duration leaseDuration,
         @DefaultValue Retry retry,
-        @DefaultValue("60s") Duration stepExecutionTimeout) {
+        @DefaultValue("60s") Duration stepExecutionTimeout,
+        @DefaultValue("1s") Duration interruptGrace) {
 
     public record Retry(
             @DefaultValue("1s") Duration base,
@@ -22,6 +23,6 @@ public record EngineProperties(
 
     public EngineSettings toSettings() {
         return new EngineSettings(leaseDuration, new RetryPolicy(retry.base(), retry.cap(), retry.maxAttempts()),
-                stepExecutionTimeout);
+                stepExecutionTimeout, interruptGrace);
     }
 }

@@ -43,7 +43,7 @@ class WorkerReliabilityIT {
 
     private static final Duration LEASE = Duration.ofMillis(600);
     private static final RetryPolicy RETRY = new RetryPolicy(Duration.ofMillis(20), Duration.ofMillis(100), 3);
-    private static final EngineSettings ENGINE = new EngineSettings(LEASE, RETRY, Duration.ofSeconds(10));
+    private static final EngineSettings ENGINE = new EngineSettings(LEASE, RETRY, Duration.ofSeconds(10), Duration.ofSeconds(1));
     private static final WorkerSettings WORKER =
             new WorkerSettings(4, Duration.ofMillis(20), Duration.ofMillis(50), Duration.ofSeconds(5), Duration.ofSeconds(5));
 

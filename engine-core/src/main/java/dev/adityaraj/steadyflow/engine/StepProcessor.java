@@ -36,7 +36,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  *   <li>T2: check the lease, record that the attempt started, and load what the handler needs. If the retry
  *       limit was already used up by attempts that never reported back, dead-letter here instead (S-11).</li>
  *   <li>Run the handler on its own virtual thread, with no transaction open, and wait for whichever comes
- *       first: its result, the step's execution timeout, or a stop signal from the worker ({@link Lease}).</li>
+ *       first: its result, the step's execution timeout, or a stop signal from the worker ({@link Lease}).
+ *       After a timeout, the interrupted handler gets a short grace to return its own result (ADR 0023).</li>
  *   <li>T3: fenced on the lease token, record the result, schedule what comes next, run the hook. If the
  *       database is unavailable, T3 is retried until the lease would have expired (S-7).</li>
  * </ol>
@@ -59,7 +60,8 @@ public class StepProcessor {
 
     /** How waiting for the handler ended. */
     private sealed interface Outcome {
-        record Finished(StepResult result) implements Outcome {
+        /** {@code fromHandler} is false for a timeout the handler gave no result for (ADR 0023). */
+        record Finished(StepResult result, boolean fromHandler) implements Outcome {
         }
 
         record Stopped(Lease.Stop reason) implements Outcome {
@@ -123,7 +125,7 @@ public class StepProcessor {
 
         switch (runHandler(run.step(), run.context(), lease)) {
             case Outcome.Finished finished -> {
-                return recordUntilLeaseExpires(lease, run.definition(), run.step(), finished.result());
+                return recordUntilLeaseExpires(lease, run, finished);
             }
             case Outcome.Stopped stopped when stopped.reason() == Lease.Stop.RELEASE -> {
                 returnUnfinished(task);
@@ -184,10 +186,7 @@ public class StepProcessor {
                     .get(step.executionTimeout().toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
             handlerThread.interrupt();
-            String error = "step timed out after " + step.executionTimeout();
-            log.warn("step timed out: workflow=" + context.workflowId() + " step=" + context.stepIndex()
-                    + " attempt=" + context.attempt() + " timeout=" + step.executionTimeout());
-            return new Outcome.Finished(StepResult.retry(error));
+            return afterTimeout(result, step, context);
         } catch (ExecutionException e) {
             // The handler threw; resultOf turns that into a Retry below.
         } catch (InterruptedException e) {
@@ -197,10 +196,37 @@ public class StepProcessor {
         }
         if (result.isDone()) {
             // A result that arrived together with a stop signal still counts: it is recorded, fenced as usual.
-            return new Outcome.Finished(resultOf(result, step, context));
+            return new Outcome.Finished(resultOf(result, step, context), true);
         }
         handlerThread.interrupt();
         return new Outcome.Stopped(lease.stopSignal().join());
+    }
+
+    /**
+     * ADR 0023: after interrupting a timed-out handler, wait up to the interrupt grace for its own result, so
+     * the hook it carries keeps the caller's records in step with the engine. A returned Retry gets the timeout
+     * as its error, since the engine knows why the attempt ended; any other result is recorded as returned.
+     * If the handler throws or doesn't return in time, the engine records a bare timeout.
+     */
+    private Outcome.Finished afterTimeout(CompletableFuture<StepResult> result, StepDefinition step, StepContext context) {
+        String error = "step timed out after " + step.executionTimeout();
+        StepResult returned;
+        try {
+            returned = result.get(settings.interruptGrace().toNanos(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException | ExecutionException e) {
+            returned = null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            returned = null;
+        }
+        log.warn("step timed out: workflow=" + context.workflowId() + " step=" + context.stepIndex()
+                + " attempt=" + context.attempt() + " timeout=" + step.executionTimeout()
+                + " handlerResult=" + (returned == null ? "none" : returned.getClass().getSimpleName()));
+        return switch (returned) {
+            case null -> new Outcome.Finished(StepResult.retry(error), false);
+            case StepResult.Retry retry -> new Outcome.Finished(new StepResult.Retry(error, retry.hook()), true);
+            default -> new Outcome.Finished(returned, true);
+        };
     }
 
     private StepResult resultOf(CompletableFuture<StepResult> result, StepDefinition step, StepContext context) {
@@ -221,13 +247,13 @@ public class StepProcessor {
      * another worker may own the task, and the fence would reject the result anyway. Repeating T3 is safe
      * because a committed T3 always deletes the task or moves its token (see {@link TaskRepository}).
      */
-    private Optional<Decision> recordUntilLeaseExpires(Lease lease, WorkflowDefinition definition, StepDefinition step,
-                                                       StepResult result) {
+    private Optional<Decision> recordUntilLeaseExpires(Lease lease, Begin.Run run, Outcome.Finished finished) {
         ClaimedTask task = lease.task();
+        StepResult result = finished.result();
         Duration pause = settings.leaseDuration().dividedBy(10);
         while (true) {
             try {
-                return Optional.of(transaction.execute(status -> record(task, definition, step, result)));
+                return Optional.of(transaction.execute(status -> record(task, run, finished)));
             } catch (LeaseLostException e) {
                 log.warn("lease lost, result discarded: " + describe(task) + " result=" + result.getClass().getSimpleName());
                 return Optional.empty();
@@ -250,8 +276,10 @@ public class StepProcessor {
         }
     }
 
-    private Decision record(ClaimedTask task, WorkflowDefinition definition, StepDefinition step, StepResult result) {
-        return switch (result) {
+    private Decision record(ClaimedTask task, Begin.Run run, Outcome.Finished finished) {
+        WorkflowDefinition definition = run.definition();
+        StepDefinition step = run.step();
+        return switch (finished.result()) {
             case StepResult.Completed completed -> {
                 requireDelete(task);
                 steps.finishAttempt(task.workflowId(), task.stepIndex(), task.attempt(), "COMPLETED", null);
@@ -270,7 +298,12 @@ public class StepProcessor {
             }
             case StepResult.Retry retry -> {
                 if (task.attemptsUsed() >= step.retryPolicy().maxAttempts()) {
-                    yield deadLetter(task, "RETRY", retry.error() + " (attempts exhausted)", retry.hook());
+                    Decision decision = deadLetter(task, "RETRY", retry.error() + " (attempts exhausted)", retry.hook());
+                    if (!finished.fromHandler()) {
+                        // The last attempt timed out with no result, so none of the handler's hooks ran (ADR 0023).
+                        step.handler().onAttemptsExhaustedWithoutResult(run.context());
+                    }
+                    yield decision;
                 }
                 Duration delay = backoff.delayAfter(step.retryPolicy(), task.attemptsUsed());
                 if (!tasks.rescheduleFenced(task.id(), task.leaseToken(), delay)) {

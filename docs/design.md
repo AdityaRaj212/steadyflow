@@ -240,7 +240,7 @@ Notes on the less obvious columns:
 A workflow type is a name plus an ordered list of steps, registered in Java code at startup. Each step has:
 
 - a **handler**: code that receives the workflow input and earlier steps' outputs, and returns a result;
-- a **retry policy** (D3) and an **execution timeout** (an attempt that runs longer is stopped and treated as Retry);
+- a **retry policy** (D3) and an **execution timeout** (an attempt that runs longer is interrupted and treated as Retry; a result the handler returns within a short grace after the interrupt is recorded with its hook, [ADR 0023](adr/0023-record-a-timed-out-handlers-own-result.md));
 - optionally a **compensation** handler (sagas, D5) and a **delay** before it runs (F-11, D4).
 
 A handler's result tells the engine what to do next:

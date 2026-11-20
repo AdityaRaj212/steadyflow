@@ -121,6 +121,69 @@ class ReliabilityIT {
         assertThat(attempt.error()).hasValueSatisfying(e -> assertThat(e).contains("timed out after PT0.2S"));
     }
 
+    // ADR 0023: after the timeout interrupts it, a handler's own result is recorded, hook and all.
+
+    @Test
+    void aTimedOutHandlerThatReturnsOnTheInterruptHasItsResultAndHookRecorded() {
+        WorkflowRegistry registry = timeoutRegistry(returnsRetryWhenInterrupted(), RETRY);
+        UUID id = db.engine(registry).start("t", "k", "p", "{}").workflowId();
+
+        assertThat(db.processor(registry, "w1").process(claimOne("w1"))).contains(Decision.RETRY_SCHEDULED);
+
+        assertThat(hookWrites()).as("the handler's hook ran with the engine's decision").containsExactly("RETRY_SCHEDULED");
+        WorkflowView.AttemptView attempt = db.engine(registry).inspect(id).orElseThrow().steps().getFirst().attempts().getFirst();
+        assertThat(attempt.outcome()).contains("RETRY");
+        assertThat(attempt.error()).as("the engine knows why the attempt ended").contains("step timed out after PT0.2S");
+    }
+
+    @Test
+    void aTimeoutOnTheLastAttemptRunsTheHandlersHookWithDeadLettered() {
+        RetryPolicy once = new RetryPolicy(Duration.ofSeconds(1), Duration.ofSeconds(1), 1);
+        WorkflowRegistry registry = timeoutRegistry(returnsRetryWhenInterrupted(), once);
+        UUID id = db.engine(registry).start("t", "k", "p", "{}").workflowId();
+
+        assertThat(db.processor(registry, "w1").process(claimOne("w1"))).contains(Decision.DEAD_LETTERED);
+
+        assertThat(hookWrites()).as("the hook, not the no-result callback").containsExactly("DEAD_LETTERED");
+        assertThat(db.engine(registry).inspect(id).orElseThrow().status()).isEqualTo(WorkflowStatus.DEAD_LETTERED);
+    }
+
+    @Test
+    void aHandlerThatIgnoresTheInterruptIsRecordedAsABareTimeoutAfterTheGrace() throws Exception {
+        CountDownLatch finished = new CountDownLatch(1);
+        WorkflowRegistry registry = timeoutRegistry(ignoresInterrupts(Duration.ofSeconds(2), finished), RETRY);
+        UUID id = db.engine(registry).start("t", "k", "p", "{}").workflowId();
+        EngineSettings shortGrace = new EngineSettings(Duration.ofSeconds(30), RETRY, Duration.ofSeconds(30),
+                Duration.ofMillis(300));
+
+        long started = System.nanoTime();
+        assertThat(db.processor(registry, "w1", shortGrace).process(claimOne("w1"))).contains(Decision.RETRY_SCHEDULED);
+
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).as("timeout + grace, not the handler's 2s")
+                .isLessThan(Duration.ofMillis(1500));
+        assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(200);
+        assertThat(hookWrites()).as("a result that arrives after the grace is never recorded").isEmpty();
+        WorkflowView.AttemptView attempt = db.engine(registry).inspect(id).orElseThrow().steps().getFirst().attempts().getFirst();
+        assertThat(attempt.error()).contains("step timed out after PT0.2S");
+    }
+
+    @Test
+    void aLastAttemptThatTimesOutWithoutAResultCallsTheNoResultCallback() throws Exception {
+        RetryPolicy once = new RetryPolicy(Duration.ofSeconds(1), Duration.ofSeconds(1), 1);
+        CountDownLatch finished = new CountDownLatch(1);
+        WorkflowRegistry registry = timeoutRegistry(ignoresInterrupts(Duration.ofSeconds(1), finished), once);
+        UUID id = db.engine(registry).start("t", "k", "p", "{}").workflowId();
+        EngineSettings shortGrace = new EngineSettings(Duration.ofSeconds(30), RETRY, Duration.ofSeconds(30),
+                Duration.ofMillis(100));
+
+        assertThat(db.processor(registry, "w1", shortGrace).process(claimOne("w1"))).contains(Decision.DEAD_LETTERED);
+
+        assertThat(hookWrites()).as("the caller can still mark its own record dead-lettered").containsExactly("EXHAUSTED");
+        assertThat(db.engine(registry).inspect(id).orElseThrow().status()).isEqualTo(WorkflowStatus.DEAD_LETTERED);
+        assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
     @Test
     void aStepWhoseAttemptsNeverReportBackIsDeadLetteredAtTheLimit() {
         // S-11: the worker dies during every attempt. Each claim still counts, so the limit is reached.
@@ -315,13 +378,62 @@ class ReliabilityIT {
         };
     }
 
+    /** Sleeps, and on the interrupt returns a Retry whose hook records the engine's decision. */
+    private static StepHandler returnsRetryWhenInterrupted() {
+        return c -> {
+            try {
+                Thread.sleep(Duration.ofSeconds(30));
+            } catch (InterruptedException e) {
+                return StepResult.retry("interrupted").withHook(d -> hookWrite(c, d.name()));
+            }
+            return StepResult.completed(null);
+        };
+    }
+
+    /** Keeps going through interrupts for {@code runFor}, then returns a result with a hook. */
+    private static StepHandler ignoresInterrupts(Duration runFor, CountDownLatch finished) {
+        return new StepHandler() {
+            @Override
+            public StepResult execute(StepContext context) {
+                long end = System.nanoTime() + runFor.toNanos();
+                while (System.nanoTime() < end) {
+                    try {
+                        Thread.sleep(20);
+                    } catch (InterruptedException ignored) {
+                        // deliberately ignored: this handler doesn't cooperate
+                    }
+                }
+                finished.countDown();
+                return StepResult.retry("late").withHook(d -> hookWrite(context, "LATE_" + d.name()));
+            }
+
+            @Override
+            public void onAttemptsExhaustedWithoutResult(StepContext context) {
+                hookWrite(context, "EXHAUSTED");
+            }
+        };
+    }
+
+    private static WorkflowRegistry timeoutRegistry(StepHandler handler, RetryPolicy retry) {
+        return new WorkflowRegistry(List.of(new WorkflowDefinition("t", List.of(
+                new StepDefinition("slow", handler, retry, Duration.ofMillis(200))))));
+    }
+
+    private static void hookWrite(StepContext context, String decision) {
+        db.jdbc.sql("INSERT INTO hook_writes VALUES (:id, :d)").param("id", context.workflowId()).param("d", decision).update();
+    }
+
+    private static List<String> hookWrites() {
+        return db.jdbc.sql("SELECT decision FROM hook_writes").query(String.class).list();
+    }
+
     private static WorkflowRegistry registry(StepHandler handler) {
         return new WorkflowRegistry(List.of(new WorkflowDefinition("t", List.of(
                 new StepDefinition("only", handler, RETRY, Duration.ofSeconds(30))))));
     }
 
     private static EngineSettings settings(Duration lease) {
-        return new EngineSettings(lease, RETRY, Duration.ofSeconds(30));
+        return new EngineSettings(lease, RETRY, Duration.ofSeconds(30), Duration.ofSeconds(1));
     }
 
     private static ClaimedTask claimOne(String worker) {

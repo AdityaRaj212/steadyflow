@@ -91,15 +91,20 @@ public class DeliveryStep implements StepHandler {
             log.warn("delivery attempt failed: error=" + error + " ms=" + ms + " " + ids(target, context));
             return StepResult.retry(error).withHook(finish(target, context, attemptId, ms, null, error, null));
         } catch (InterruptedException e) {
-            // The engine interrupts a step that overran its timeout, lost its lease, or is being returned on
-            // shutdown. In each case the engine ignores what we return, so just keep the interrupt visible.
+            // The engine interrupts a step that overran its execution timeout, lost its lease, or is being
+            // returned on shutdown. Only after a timeout is the result recorded (ADR 0023): the hook then
+            // finishes the attempt row and sets the status, so the delivery log matches the engine.
             Thread.currentThread().interrupt();
             int ms = elapsedMs(started);
-            return StepResult.retry("interrupted").withHook(finish(target, context, attemptId, ms, null, "interrupted", null));
+            String error = "step execution timeout";
+            return StepResult.retry(error).withHook(finish(target, context, attemptId, ms, null, error, null));
         }
     }
 
-    /** S-11: every attempt's worker died or lost its lease, so the engine dead-lettered without a result. */
+    /**
+     * The engine dead-lettered without a result: every attempt's worker died or lost its lease (S-11), or the
+     * last attempt timed out without returning within the interrupt grace (ADR 0023).
+     */
     @Override
     public void onAttemptsExhaustedWithoutResult(StepContext context) {
         UUID deliveryId = DeliveryInput.parse(context.input());

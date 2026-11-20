@@ -34,7 +34,8 @@ public final class EngineTestDatabase implements AutoCloseable {
     public static final EngineSettings SETTINGS = new EngineSettings(
             Duration.ofSeconds(30),
             new RetryPolicy(Duration.ofMillis(50), Duration.ofSeconds(1), 3),
-            Duration.ofSeconds(10));
+            Duration.ofSeconds(10),
+            Duration.ofSeconds(1));
 
     private final PostgreSQLContainer container;
     private final HikariDataSource dataSource;

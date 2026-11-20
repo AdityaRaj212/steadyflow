@@ -43,7 +43,7 @@ class PinningIT {
 
     private static final Duration LEASE = Duration.ofSeconds(10);
     private static final EngineSettings ENGINE = new EngineSettings(LEASE,
-            new RetryPolicy(Duration.ofMillis(10), Duration.ofMillis(100), 3), Duration.ofSeconds(10));
+            new RetryPolicy(Duration.ofMillis(10), Duration.ofMillis(100), 3), Duration.ofSeconds(10), Duration.ofSeconds(1));
     private static final WorkerSettings WORKER =
             new WorkerSettings(64, Duration.ofMillis(5), Duration.ofMillis(20), Duration.ofSeconds(5), Duration.ofSeconds(5));
     private static EngineTestDatabase db;
