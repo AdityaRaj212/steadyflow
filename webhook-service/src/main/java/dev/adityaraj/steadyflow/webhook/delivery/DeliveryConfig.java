@@ -62,8 +62,9 @@ public class DeliveryConfig {
 
     @Bean
     DeliveryStep deliveryStep(DeliveryRepository deliveries, EndpointRepository endpoints, WebhookSender sender,
-                              CircuitBreaker circuitBreaker, Bulkhead bulkhead, Clock clock) {
-        return new DeliveryStep(deliveries, endpoints, sender, circuitBreaker, bulkhead, clock);
+                              CircuitBreaker circuitBreaker, Bulkhead bulkhead, DeliveryProperties settings,
+                              Clock clock) {
+        return new DeliveryStep(deliveries, endpoints, sender, circuitBreaker, bulkhead, settings, clock);
     }
 
     @Bean

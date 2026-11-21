@@ -211,6 +211,7 @@ erDiagram
         uuid workflow_id FK
         text status
         uuid replay_of "null unless a replay"
+        timestamptz requeued_at "max-age restarts here, ADR 0024"
     }
     DELIVERY_ATTEMPT {
         bigint id PK
@@ -593,6 +594,8 @@ stateDiagram-v2
 > - Deliveries arriving while a probe is in flight are deferred briefly (`defer_jitter`), not until the claim lapses, so they follow quickly once the probe succeeds.
 > - The bulkhead slot is taken before the circuit is asked, so a worker that wins the probe always has a slot to send it with.
 
+> **Changed in Phase 3 (2026-11-21), ADR 0024.** Deferral had no upper bound, so a delivery behind a circuit that never closed was deferred forever and never reached the dead-letter queue. A delivery that would be held back (open circuit or full bulkhead) once it is `delivery.max_age` old, counted on the database clock from `coalesce(requeued_at, created_at)`, now fails instead and is dead-lettered. Deferrals are never scheduled past that deadline. A delivery that can be sent is sent however old it is, so retries keep their own budget.
+
 **Known cost.** While a circuit is open, its deferred tasks are claimed, deferred and claimed again roughly once per open period. With a large backlog for one dead endpoint, that is wasted claim work. If load tests show this matters, the fix is to let the claim query skip tasks whose gate is closed: a generic "gate key" on tasks, which the engine can support without knowing what an endpoint is. Not built unless measured.
 
 ### 6.4 Replay (F-12)
@@ -806,6 +809,7 @@ Every limit and duration is a setting with a default (CLAUDE.md). Defaults are c
 | `http.connect_timeout`, `http.request_timeout`, `http.max_response_bytes` | Outbound delivery |
 | `circuit.failure_threshold`, `circuit.open_base`, `circuit.open_cap` | Breaker behaviour |
 | `bulkhead.per_endpoint` | In-flight cap per endpoint per worker |
+| `delivery.max_age` | How long a delivery may be held back by a circuit or bulkhead before it is dead-lettered (ADR 0024) |
 | `ingest.max_payload_bytes` | 256 KB per requirements |
 | `outbound.allowlist` | Addresses exempt from the SSRF policy (dev and test only) |
 | `step.execution_timeout` | Default per-step time limit (overridable per step) |

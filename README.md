@@ -24,6 +24,7 @@ What exists today:
   - a delivery log of every attempt, and requeue of a dead-lettered delivery;
   - a circuit breaker per endpoint, shared by all workers through PostgreSQL. After `circuit.failure-threshold` consecutive timeouts, connection errors, 5xx or 429 responses it holds that endpoint's deliveries back without spending attempts, then lets exactly one worker probe it, opening for twice as long after each failed probe (ADR 0012);
   - a bulkhead that caps in-flight requests per endpoint per worker, so a hanging endpoint can't take every worker slot before its circuit opens;
+  - a maximum age for held deliveries: one held back by an open circuit or a full bulkhead for `delivery.max-age` (default 24h, counted from creation or the last requeue) is dead-lettered instead of deferred again, so it can be seen and requeued (ADR 0024);
   - 503, never an acknowledgement, while PostgreSQL is unavailable.
 
 Not built yet:
@@ -31,7 +32,7 @@ Not built yet:
 
 Everything else under "Planned scope" is also still to be built. This README is updated as features are built and measured.
 
-**Known limitation (circuit breaker).** While an endpoint's circuit stays open, its deliveries are deferred indefinitely: deferrals don't count as attempts, so they never reach the dead-letter queue. Each deferred delivery is claimed and deferred again about once per open period (at most `circuit.open-cap`), which is wasted claim work if one dead endpoint has a large backlog (ADR 0012, Consequences).
+**Known limitation (circuit breaker).** While an endpoint's circuit is open, each deferred delivery is claimed and deferred again about once per open period (at most `circuit.open-cap`), until it is delivered or reaches `delivery.max-age`. That is wasted claim work if one dead endpoint has a large backlog (ADR 0012, Consequences). A delivery dead-lettered for its age has no attempts in the delivery log, because no request was made; the reason is recorded on its engine step.
 
 **Known limitation (ADR 0011).** Endpoint signing secrets are stored in plaintext in PostgreSQL, because computing an HMAC needs the original secret. Anyone with read access to the database can read them. They are never logged and never returned after the endpoint is created.
 

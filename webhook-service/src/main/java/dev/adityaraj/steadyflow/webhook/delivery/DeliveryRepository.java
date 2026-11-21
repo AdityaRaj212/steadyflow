@@ -24,9 +24,15 @@ public class DeliveryRepository {
                              String responseSnippet) {
     }
 
-    /** Everything the delivery step needs, loaded in one read. */
+    /**
+     * Everything the delivery step needs, loaded in one read.
+     *
+     * @param heldFrom when the delivery was created or last requeued: where its max-age starts (ADR 0024)
+     * @param dbNow    the database clock at this read, the same clock as {@code heldFrom} and as the engine's
+     *                 claim query, so deferral times don't depend on this worker's clock (INV-6)
+     */
     record Target(UUID deliveryId, UUID tenantId, UUID eventId, UUID endpointId, String url, boolean endpointEnabled,
-                  boolean endpointDeleted, byte[] payload) {
+                  boolean endpointDeleted, byte[] payload, Instant heldFrom, Instant dbNow) {
     }
 
     /** Optional filters for {@link #search}; null means "any". */
@@ -57,7 +63,8 @@ public class DeliveryRepository {
     Optional<Target> loadTarget(UUID deliveryId) {
         return jdbc.sql("""
                 SELECT d.id, d.tenant_id, d.event_id, d.endpoint_id, e.url, e.enabled,
-                       e.deleted_at IS NOT NULL AS deleted, ev.payload
+                       e.deleted_at IS NOT NULL AS deleted, ev.payload,
+                       COALESCE(d.requeued_at, d.created_at) AS held_from, now() AS db_now
                 FROM   webhook.delivery d
                 JOIN   webhook.endpoint e  ON e.id = d.endpoint_id
                 JOIN   webhook.event    ev ON ev.id = d.event_id
@@ -72,7 +79,9 @@ public class DeliveryRepository {
                         rs.getString("url"),
                         rs.getBoolean("enabled"),
                         rs.getBoolean("deleted"),
-                        rs.getBytes("payload")))
+                        rs.getBytes("payload"),
+                        rs.getTimestamp("held_from").toInstant(),
+                        rs.getTimestamp("db_now").toInstant()))
                 .optional();
     }
 
@@ -89,6 +98,15 @@ public class DeliveryRepository {
         jdbc.sql("UPDATE webhook.delivery SET status = :status, updated_at = now() WHERE id = :id")
                 .param("id", deliveryId)
                 .param("status", status.name())
+                .update();
+    }
+
+    /** Back to PENDING after a requeue, with a fresh max-age from now (ADR 0024). */
+    void markRequeued(UUID deliveryId) {
+        jdbc.sql("""
+                UPDATE webhook.delivery SET status = 'PENDING', requeued_at = now(), updated_at = now() WHERE id = :id
+                """)
+                .param("id", deliveryId)
                 .update();
     }
 

@@ -27,14 +27,15 @@ public class RequeueService {
     /**
      * The engine's requeue joins this transaction, so the run going back to RUNNING and the delivery going
      * back to PENDING commit together. Requeueing twice gives 409 the second time: the run is no longer
-     * dead-lettered.
+     * dead-lettered. Requeue also restarts the delivery's max-age (ADR 0024), or a delivery dead-lettered for
+     * being held back too long would be given up again at its first claim.
      */
     @Transactional
     public DeliveryRepository.DeliveryRow requeue(UUID tenantId, UUID deliveryId) {
         UUID workflowId = deliveries.workflowId(tenantId, deliveryId).orElseThrow(() -> new NotFoundException("delivery"));
         switch (engine.requeue(workflowId)) {
             case REQUEUED -> {
-                deliveries.setStatus(deliveryId, DeliveryStatus.PENDING);
+                deliveries.markRequeued(deliveryId);
                 log.info("delivery requeued: tenant=" + tenantId + " delivery=" + deliveryId + " workflow=" + workflowId);
             }
             case NOT_DEAD_LETTERED -> throw new ConflictException("only a DEAD_LETTERED delivery can be requeued");

@@ -51,6 +51,10 @@ steadyflow:
   bulkhead:
     per-endpoint: 8
     defer: 1s
+  # A delivery held back by an open circuit or a full bulkhead for this long, counted from its creation or
+  # last requeue, is dead-lettered instead of deferred again (ADR 0024). Keep it well above circuit.open-cap.
+  delivery:
+    max-age: 24h
   # Worker role only.
   worker:
     max-in-flight: 64

@@ -3,6 +3,7 @@ package dev.adityaraj.steadyflow.webhook.delivery;
 import java.io.IOException;
 import java.net.URI;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,7 +25,8 @@ import org.apache.commons.logging.LogFactory;
  * <ol>
  *   <li>load the delivery, event, endpoint and current secrets (reads only);</li>
  *   <li>take a bulkhead slot and ask the endpoint's circuit breaker. Either can defer the delivery, which the
- *       engine doesn't count as an attempt (ADR 0012);</li>
+ *       engine doesn't count as an attempt (ADR 0012), until the delivery has been held back for
+ *       {@code max-age}: then it is dead-lettered instead (ADR 0024);</li>
  *   <li>insert a {@code delivery_attempt} row on its own, so a crash mid-call still leaves a trace;</li>
  *   <li>sign and POST, with no transaction open;</li>
  *   <li>return the result with a completion hook that finishes the attempt row, sets {@code delivery.status}
@@ -42,15 +44,17 @@ public class DeliveryStep implements StepHandler {
     private final WebhookSender sender;
     private final CircuitBreaker circuit;
     private final Bulkhead bulkhead;
+    private final DeliveryProperties settings;
     private final Clock clock;
 
     public DeliveryStep(DeliveryRepository deliveries, EndpointRepository endpoints, WebhookSender sender,
-                        CircuitBreaker circuit, Bulkhead bulkhead, Clock clock) {
+                        CircuitBreaker circuit, Bulkhead bulkhead, DeliveryProperties settings, Clock clock) {
         this.deliveries = deliveries;
         this.endpoints = endpoints;
         this.sender = sender;
         this.circuit = circuit;
         this.bulkhead = bulkhead;
+        this.settings = settings;
         this.clock = clock;
     }
 
@@ -77,17 +81,35 @@ public class DeliveryStep implements StepHandler {
         // Take the slot before asking the circuit, so a worker that claims the probe can always send it.
         Optional<Bulkhead.Permit> slot = bulkhead.tryAcquire(target.endpointId());
         if (slot.isEmpty()) {
-            log.info("delivery deferred: bulkhead full for this endpoint " + ids(target, context));
-            return StepResult.defer(bulkhead.retryAt(clock.instant()));
+            return holdBack(target, context, bulkhead.retryAt(target.dbNow()), "bulkhead full");
         }
         try (Bulkhead.Permit held = slot.get()) {
             CircuitBreaker.Permission permission = circuit.before(target.endpointId(), ids(target, context));
             if (permission instanceof CircuitBreaker.Permission.Defer defer) {
-                log.info("delivery deferred: " + defer.reason() + ", until " + defer.until() + " " + ids(target, context));
-                return StepResult.defer(defer.until());
+                return holdBack(target, context, defer.until(), defer.reason());
             }
+            // A Call, possibly as the probe: it is always sent, however old the delivery is.
             return send(target, context, keys, (CircuitBreaker.Permission.Call) permission);
         }
+    }
+
+    /**
+     * Defer the delivery to {@code wanted}, but not past its max-age deadline. Once held back that long, fail it,
+     * so the engine dead-letters it instead of deferring it forever (ADR 0024). Nothing was sent, so no attempt
+     * row is written; the reason is kept as the step's error.
+     */
+    private StepResult holdBack(DeliveryRepository.Target target, StepContext context, Instant wanted, String reason) {
+        return switch (HoldLimit.decide(target.heldFrom(), target.dbNow(), settings.maxAge(), wanted)) {
+            case HoldLimit.DeferUntil defer -> {
+                log.info("delivery deferred: " + reason + ", until " + defer.until() + " " + ids(target, context));
+                yield StepResult.defer(defer.until());
+            }
+            case HoldLimit.Expired expired -> {
+                String error = "held back longer than max-age " + settings.maxAge() + ": " + reason;
+                log.warn("delivery not sent: " + error + " " + ids(target, context));
+                yield StepResult.fail(error).withHook(statusOnly(target, context));
+            }
+        };
     }
 
     private StepResult send(DeliveryRepository.Target target, StepContext context, List<byte[]> keys,

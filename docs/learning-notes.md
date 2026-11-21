@@ -153,7 +153,14 @@ If two identical requests race, the second `INSERT` waits on the unique index un
 
 **What counts as a failure.** No response (timeout or connection error), 5xx or 429. A 400 or 404 is still a failed delivery and is retried, but it means the endpoint is up, so it doesn't push the circuit towards open.
 
-**Deferring instead of failing.** While the circuit is open, the delivery returns `Defer` (built in M3), which gives the attempt back. A long outage doesn't burn through the retry budget, and the delivery log shows no attempt for time spent waiting. The trade-off is that a delivery behind a circuit that never closes waits indefinitely: deferrals never reach the dead-letter queue. That's written down as a known limitation.
+**Deferring instead of failing.** While the circuit is open, the delivery returns `Defer` (built in M3), which gives the attempt back. A long outage doesn't burn through the retry budget, and the delivery log shows no attempt for time spent waiting. The catch: a delivery behind a circuit that never closes would wait forever, and never reach the dead-letter queue where someone could see it.
+
+**A maximum age for waiting (ADR 0024).** Attempts already bound how long a delivery spends *failing*. Nothing bounded how long it spends *waiting*. So before deferring, the step checks the delivery's age; once it's `delivery.max-age` old (default 24h) it returns `Fail` instead, and the engine dead-letters it the normal way. Three details matter:
+- The age counts from `coalesce(requeued_at, created_at)`. Without `requeued_at`, a requeued delivery behind a still-open circuit would be dead-lettered again at its first claim, and requeue would be useless.
+- A deferral is never scheduled past the deadline. Otherwise a delivery would sit until the circuit's `open_until` (up to `open-cap`) before anyone noticed it had expired.
+- The age and "now" both come from the database clock, read with the delivery, so a worker with a wrong clock can't expire deliveries early (INV-6).
+
+The limit only applies where the delivery would be held back. A delivery that can be sent is sent, however old, so this doesn't shorten its retries, and the probe is never thrown away. A count of deferrals would have been simpler, but a count doesn't map to time: a bulkhead deferral is about a second, a circuit deferral up to ten minutes.
 
 **Why a bulkhead as well.** A circuit opens only after N failures. A hanging endpoint takes the full HTTP timeout to produce each failure, and meanwhile it could hold every worker slot. The bulkhead is a semaphore per endpoint per worker (default 8 of the worker's 64 slots). A delivery that can't get a slot is deferred briefly. The slot is taken before the circuit is asked, so a worker that wins the probe always has a slot to send it.
 
