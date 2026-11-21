@@ -3,10 +3,16 @@ package dev.adityaraj.steadyflow.webhook.delivery;
 import java.net.http.HttpClient;
 import java.time.Clock;
 import java.util.List;
+import java.util.Random;
 
 import dev.adityaraj.steadyflow.engine.api.RetryPolicy;
 import dev.adityaraj.steadyflow.engine.api.StepDefinition;
 import dev.adityaraj.steadyflow.engine.api.WorkflowDefinition;
+import dev.adityaraj.steadyflow.webhook.circuit.Bulkhead;
+import dev.adityaraj.steadyflow.webhook.circuit.BulkheadProperties;
+import dev.adityaraj.steadyflow.webhook.circuit.CircuitBreaker;
+import dev.adityaraj.steadyflow.webhook.circuit.CircuitProperties;
+import dev.adityaraj.steadyflow.webhook.circuit.CircuitRepository;
 import dev.adityaraj.steadyflow.webhook.config.EngineProperties;
 import dev.adityaraj.steadyflow.webhook.endpoint.EndpointRepository;
 import org.springframework.context.annotation.Bean;
@@ -44,9 +50,20 @@ public class DeliveryConfig {
     }
 
     @Bean
+    CircuitBreaker circuitBreaker(CircuitRepository circuits, CircuitProperties settings) {
+        // java.util.Random is thread-safe, and jitter only needs spread, not unpredictability.
+        return new CircuitBreaker(circuits, settings, new Random());
+    }
+
+    @Bean
+    Bulkhead bulkhead(BulkheadProperties settings) {
+        return new Bulkhead(settings, new Random());
+    }
+
+    @Bean
     DeliveryStep deliveryStep(DeliveryRepository deliveries, EndpointRepository endpoints, WebhookSender sender,
-                              Clock clock) {
-        return new DeliveryStep(deliveries, endpoints, sender, clock);
+                              CircuitBreaker circuitBreaker, Bulkhead bulkhead, Clock clock) {
+        return new DeliveryStep(deliveries, endpoints, sender, circuitBreaker, bulkhead, clock);
     }
 
     @Bean

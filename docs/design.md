@@ -190,6 +190,7 @@ erDiagram
         uuid endpoint_id PK
         text state
         int consecutive_failures
+        int openings "consecutive openings, for doubling"
         timestamptz open_until
         bigint probe_token
     }
@@ -585,6 +586,12 @@ stateDiagram-v2
 1. **Shared state in PostgreSQL, hand-written (recommended).** Consistent across workers, survives restarts, queryable for an API or metrics. It is only a few dozen lines of state machine.
 2. **In-memory breaker per worker, e.g. Resilience4j.** No database writes, but each worker learns about the failure separately (N workers mean N times the failed calls and N probes), the state is lost on restart, and it's another dependency.
 3. **Redis.** Out of scope.
+
+> **Clarified in Phase 3 (2026-11-20).** Details the design left open, settled while building M4. They change no decision in ADR 0012:
+> - The row also stores `openings`, the number of times in a row the circuit has opened without closing. The open period is `open_base x 2^(openings - 1)`, capped at `open_cap`.
+> - Claiming the probe also moves `open_until` forward by `probe_lease`. While HALF_OPEN, `open_until` is when the probe's claim lapses, so a probe whose worker died doesn't hold the circuit half-open forever: another worker can claim it with a new `probe_token`, and only the outcome carrying the current token may close or reopen the circuit.
+> - Deliveries arriving while a probe is in flight are deferred briefly (`defer_jitter`), not until the claim lapses, so they follow quickly once the probe succeeds.
+> - The bulkhead slot is taken before the circuit is asked, so a worker that wins the probe always has a slot to send it with.
 
 **Known cost.** While a circuit is open, its deferred tasks are claimed, deferred and claimed again roughly once per open period. With a large backlog for one dead endpoint, that is wasted claim work. If load tests show this matters, the fix is to let the claim query skip tasks whose gate is closed: a generic "gate key" on tasks, which the engine can support without knowing what an endpoint is. Not built unless measured.
 

@@ -40,6 +40,17 @@ steadyflow:
     connect-timeout: 5s
     request-timeout: 10s
     max-response-bytes: 1024     # how much of a receiver's response body is read and logged
+  # Per-endpoint circuit breaker, shared by all workers through PostgreSQL (ADR 0012).
+  circuit:
+    failure-threshold: 5         # consecutive timeouts, connection errors, 5xx or 429s that open the circuit
+    open-base: 30s               # first open period; doubles after each failed probe
+    open-cap: 10m                # longest open period
+    probe-lease: 30s             # a probe claim lapses after this, in case its worker died
+    defer-jitter: 5s             # deliveries held by an open circuit come back up to this much later, at random
+  # In-flight requests per endpoint per worker; extra deliveries are deferred, not counted (ADR 0012).
+  bulkhead:
+    per-endpoint: 8
+    defer: 1s
   # Worker role only.
   worker:
     max-in-flight: 64

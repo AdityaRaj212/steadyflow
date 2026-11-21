@@ -13,6 +13,8 @@ import dev.adityaraj.steadyflow.engine.api.CompletionHook;
 import dev.adityaraj.steadyflow.engine.api.StepContext;
 import dev.adityaraj.steadyflow.engine.api.StepHandler;
 import dev.adityaraj.steadyflow.engine.api.StepResult;
+import dev.adityaraj.steadyflow.webhook.circuit.Bulkhead;
+import dev.adityaraj.steadyflow.webhook.circuit.CircuitBreaker;
 import dev.adityaraj.steadyflow.webhook.endpoint.EndpointRepository;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -21,10 +23,13 @@ import org.apache.commons.logging.LogFactory;
  * The one step of a {@code webhook.delivery} workflow (design.md section 6.3):
  * <ol>
  *   <li>load the delivery, event, endpoint and current secrets (reads only);</li>
+ *   <li>take a bulkhead slot and ask the endpoint's circuit breaker. Either can defer the delivery, which the
+ *       engine doesn't count as an attempt (ADR 0012);</li>
  *   <li>insert a {@code delivery_attempt} row on its own, so a crash mid-call still leaves a trace;</li>
  *   <li>sign and POST, with no transaction open;</li>
- *   <li>return the result with a completion hook that finishes the attempt row and sets {@code delivery.status}
- *       inside the engine's fenced transaction, so the delivery log can never disagree with the engine.</li>
+ *   <li>return the result with a completion hook that finishes the attempt row, sets {@code delivery.status}
+ *       and updates the circuit, all inside the engine's fenced transaction. So neither the delivery log nor the
+ *       circuit can disagree with what the engine recorded.</li>
  * </ol>
  * Any non-2xx response or network error is retried until attempts run out (ADR 0005).
  */
@@ -35,12 +40,17 @@ public class DeliveryStep implements StepHandler {
     private final DeliveryRepository deliveries;
     private final EndpointRepository endpoints;
     private final WebhookSender sender;
+    private final CircuitBreaker circuit;
+    private final Bulkhead bulkhead;
     private final Clock clock;
 
-    public DeliveryStep(DeliveryRepository deliveries, EndpointRepository endpoints, WebhookSender sender, Clock clock) {
+    public DeliveryStep(DeliveryRepository deliveries, EndpointRepository endpoints, WebhookSender sender,
+                        CircuitBreaker circuit, Bulkhead bulkhead, Clock clock) {
         this.deliveries = deliveries;
         this.endpoints = endpoints;
         this.sender = sender;
+        this.circuit = circuit;
+        this.bulkhead = bulkhead;
         this.clock = clock;
     }
 
@@ -64,7 +74,25 @@ public class DeliveryStep implements StepHandler {
             return StepResult.fail("endpoint has no current signing secret").withHook(statusOnly(target, context));
         }
 
-        long attemptId = deliveries.startAttempt(deliveryId, context.attempt());
+        // Take the slot before asking the circuit, so a worker that claims the probe can always send it.
+        Optional<Bulkhead.Permit> slot = bulkhead.tryAcquire(target.endpointId());
+        if (slot.isEmpty()) {
+            log.info("delivery deferred: bulkhead full for this endpoint " + ids(target, context));
+            return StepResult.defer(bulkhead.retryAt(clock.instant()));
+        }
+        try (Bulkhead.Permit held = slot.get()) {
+            CircuitBreaker.Permission permission = circuit.before(target.endpointId(), ids(target, context));
+            if (permission instanceof CircuitBreaker.Permission.Defer defer) {
+                log.info("delivery deferred: " + defer.reason() + ", until " + defer.until() + " " + ids(target, context));
+                return StepResult.defer(defer.until());
+            }
+            return send(target, context, keys, (CircuitBreaker.Permission.Call) permission);
+        }
+    }
+
+    private StepResult send(DeliveryRepository.Target target, StepContext context, List<byte[]> keys,
+                            CircuitBreaker.Permission.Call call) {
+        long attemptId = deliveries.startAttempt(target.deliveryId(), context.attempt());
         String webhookId = target.eventId().toString();
         long timestamp = clock.instant().getEpochSecond();
         Map<String, String> headers = new LinkedHashMap<>();
@@ -77,7 +105,7 @@ public class DeliveryStep implements StepHandler {
         try {
             WebhookSender.Response response = sender.post(URI.create(target.url()), headers, target.payload());
             int ms = elapsedMs(started);
-            CompletionHook hook = finish(target, context, attemptId, ms, response.status(), null, response.snippet());
+            CompletionHook hook = finish(target, context, call, attemptId, ms, response.status(), null, response.snippet());
             if (response.isSuccess()) {
                 log.info("delivery attempt succeeded: status=" + response.status() + " ms=" + ms + " " + ids(target, context));
                 return StepResult.completed(null).withHook(hook);
@@ -89,7 +117,7 @@ public class DeliveryStep implements StepHandler {
             int ms = elapsedMs(started);
             String error = e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage());
             log.warn("delivery attempt failed: error=" + error + " ms=" + ms + " " + ids(target, context));
-            return StepResult.retry(error).withHook(finish(target, context, attemptId, ms, null, error, null));
+            return StepResult.retry(error).withHook(finish(target, context, call, attemptId, ms, null, error, null));
         } catch (InterruptedException e) {
             // The engine interrupts a step that overran its execution timeout, lost its lease, or is being
             // returned on shutdown. Only after a timeout is the result recorded (ADR 0023): the hook then
@@ -97,7 +125,7 @@ public class DeliveryStep implements StepHandler {
             Thread.currentThread().interrupt();
             int ms = elapsedMs(started);
             String error = "step execution timeout";
-            return StepResult.retry(error).withHook(finish(target, context, attemptId, ms, null, error, null));
+            return StepResult.retry(error).withHook(finish(target, context, call, attemptId, ms, null, error, null));
         }
     }
 
@@ -113,10 +141,11 @@ public class DeliveryStep implements StepHandler {
                 + " workflow=" + context.workflowId() + " attempt=" + context.attempt());
     }
 
-    private CompletionHook finish(DeliveryRepository.Target target, StepContext context, long attemptId, int ms,
-                                  Integer httpStatus, String error, String snippet) {
+    private CompletionHook finish(DeliveryRepository.Target target, StepContext context, CircuitBreaker.Permission.Call call,
+                                  long attemptId, int ms, Integer httpStatus, String error, String snippet) {
         return decision -> {
             deliveries.finishAttempt(attemptId, ms, httpStatus, error, snippet);
+            circuit.record(target.endpointId(), call, httpStatus, ids(target, context));
             DeliveryStatus status = DeliveryStatus.after(decision);
             deliveries.setStatus(target.deliveryId(), status);
             log.info("delivery status " + status + " " + ids(target, context));

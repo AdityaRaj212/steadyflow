@@ -45,15 +45,16 @@ public final class WebhookTestApp {
     private final URI base;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final JsonMapper json = JsonMapper.builder().build();
+    private boolean closed;
 
-    private WebhookTestApp() {
+    private WebhookTestApp(Duration receiverHang, String... extraArgs) {
         // Keep in step with deploy/docker-compose.yml.
         postgres = new PostgreSQLContainer("postgres:18.7");
         postgres.start();
-        receiver = TestReceiver.start(0, Clock.systemUTC(), Duration.ofMinutes(5), Duration.ofSeconds(30));
+        receiver = TestReceiver.start(0, Clock.systemUTC(), Duration.ofMinutes(5), receiverHang);
         String operatorHash = HexFormat.of().formatHex(ApiKeys.sha256(OPERATOR_KEY));
-        // Command-line arguments outrank application.yaml (see ApplicationStartupIT).
-        context = new SpringApplicationBuilder(SteadyflowApplication.class).run(
+        Map<String, String> args = new java.util.LinkedHashMap<>();
+        for (String arg : List.of(
                 "--server.port=0",
                 "--steadyflow.roles=api,worker",
                 "--spring.datasource.url=" + postgres.getJdbcUrl(),
@@ -65,17 +66,40 @@ public final class WebhookTestApp {
                 "--steadyflow.engine.retry.max-attempts=3",
                 "--steadyflow.worker.poll-interval-min=20ms",
                 "--steadyflow.worker.poll-interval-max=100ms",
-                "--steadyflow.http.request-timeout=2s");
+                "--steadyflow.http.request-timeout=2s")) {
+            put(args, arg);
+        }
+        // A test's own settings replace these by key. Passing a key twice would not override: Spring binds
+        // repeated command-line options as one comma-separated value.
+        for (String arg : extraArgs) {
+            put(args, arg);
+        }
+        // Command-line arguments outrank application.yaml (see ApplicationStartupIT).
+        context = new SpringApplicationBuilder(SteadyflowApplication.class).run(
+                args.entrySet().stream().map(e -> e.getKey() + "=" + e.getValue()).toArray(String[]::new));
         jdbc = context.getBean(JdbcClient.class);
         base = URI.create("http://localhost:" + context.getEnvironment().getRequiredProperty("local.server.port"));
         Runtime.getRuntime().addShutdownHook(new Thread(this::close));
     }
 
+    private static void put(Map<String, String> args, String arg) {
+        int eq = arg.indexOf('=');
+        args.put(arg.substring(0, eq), arg.substring(eq + 1));
+    }
+
     public static synchronized WebhookTestApp get() {
         if (instance == null) {
-            instance = new WebhookTestApp();
+            instance = new WebhookTestApp(Duration.ofSeconds(30));
         }
         return instance;
+    }
+
+    /**
+     * A separate application, database and receiver for a test class that needs other settings, such as
+     * {@code --steadyflow.circuit.failure-threshold=2}. The caller closes it.
+     */
+    public static WebhookTestApp isolated(Duration receiverHang, String... settings) {
+        return new WebhookTestApp(receiverHang, settings);
     }
 
     /** Creates a tenant through the operator API and returns its first API key. */
@@ -150,7 +174,12 @@ public final class WebhookTestApp {
         }
     }
 
-    private void close() {
+    /** Idempotent: the shutdown hook may call it again after a test already did. */
+    public synchronized void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
         context.close();
         receiver.close();
         postgres.stop();

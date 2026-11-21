@@ -136,3 +136,25 @@ If two identical requests race, the second `INSERT` waits on the unique index un
 **Checking for virtual-thread pinning (ADR 0015).** On Java 21, a virtual thread that blocks inside `synchronized` pins its carrier thread (JDK 24 fixed this with JEP 491). The test records JFR's `jdk.VirtualThreadPinned` events while two workers with 64 slots each share 16 connections. Up to 112 threads were waiting inside HikariCP at the same moment, and nothing pinned. A test that finds nothing proves little unless it could have found something, so the test pins a thread on purpose first and checks that the recording sees it.
 
 **A test bug found on the way.** An M1 test expected the claim's rows back oldest first. `UPDATE ... RETURNING` promises no order, and it failed once. The claim does pick the oldest tasks; it just doesn't return them in order. The tasks in a batch run concurrently anyway, so the test now checks which tasks were claimed, not their order.
+
+## M4. Protection and security
+
+### Circuit breaker and bulkhead
+
+**Why the circuit lives in PostgreSQL.** Two workers deliver to the same endpoint. If each kept its own in-memory breaker, each would have to discover the outage separately (N workers, N times the failed calls) and each would send its own probe. One row per endpoint gives every worker the same view, it survives restarts, and the row is easy to inspect. The cost is a database read before each delivery, and a write only when something changes.
+
+**Healthy endpoints cost nothing extra on the write side.** A row is created by an endpoint's first counted failure, so a healthy endpoint never has one. The read before the call remembers whether the endpoint was healthy, so a success afterwards doesn't touch the table at all.
+
+**One winner for the probe, without a lock held across the call.** The probe is claimed with a single conditional `UPDATE ... SET state = 'HALF_OPEN', probe_token = probe_token + 1, open_until = now() + probe_lease WHERE state IN ('OPEN', 'HALF_OPEN') AND open_until <= now()`. PostgreSQL row locking means concurrent updates take turns. The first moves `open_until` into the future, so when the others re-check the `WHERE` condition, it no longer matches. Exactly one gets a row back. The test races 16 threads at it. With the `open_until <= now()` condition taken away, all 16 threads won and the test failed, so it does guard the property.
+
+**The probe has a lease too.** If the probing worker dies, the circuit would stay HALF_OPEN forever. So claiming the probe also sets `open_until` to now plus `probe_lease`, and once that passes another worker may claim it, with a new `probe_token`. The outcome of a probe only counts if its token is still current. It's the same fencing idea as the engine's lease token, applied to the circuit.
+
+**Outcomes go through the completion hook.** The circuit is updated in the delivery step's hook, inside the engine's fenced T3, with `SELECT ... FOR UPDATE` on the circuit row. So concurrent outcomes for one endpoint are applied one at a time, none is lost, and an outcome the engine rejects (a zombie's late result) never moves the circuit. The state machine itself is a set of pure functions (`CircuitRules`), so every transition has a unit test without a database.
+
+**What counts as a failure.** No response (timeout or connection error), 5xx or 429. A 400 or 404 is still a failed delivery and is retried, but it means the endpoint is up, so it doesn't push the circuit towards open.
+
+**Deferring instead of failing.** While the circuit is open, the delivery returns `Defer` (built in M3), which gives the attempt back. A long outage doesn't burn through the retry budget, and the delivery log shows no attempt for time spent waiting. The trade-off is that a delivery behind a circuit that never closes waits indefinitely: deferrals never reach the dead-letter queue. That's written down as a known limitation.
+
+**Why a bulkhead as well.** A circuit opens only after N failures. A hanging endpoint takes the full HTTP timeout to produce each failure, and meanwhile it could hold every worker slot. The bulkhead is a semaphore per endpoint per worker (default 8 of the worker's 64 slots). A delivery that can't get a slot is deferred briefly. The slot is taken before the circuit is asked, so a worker that wins the probe always has a slot to send it.
+
+**A test-harness lesson.** I let tests start their own app with extra settings, and at first I appended them to the defaults. Spring doesn't let a repeated `--key=value` override the earlier one; it binds both as one comma-separated value, so `request-timeout=2s,10s` failed to start. The settings are now merged by key.

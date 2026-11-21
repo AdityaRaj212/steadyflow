@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) and M3 (engine reliability) are done.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) and M3 (engine reliability) are done. M4 (protection and security) is in progress: the circuit breaker and bulkhead are built.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -22,12 +22,16 @@ What exists today:
   - `POST /v1/events` with idempotency keys, a 256 KB cap, and fan-out in the same transaction as the event;
   - delivery signed with the [Standard Webhooks](https://www.standardwebhooks.com/) scheme;
   - a delivery log of every attempt, and requeue of a dead-lettered delivery;
+  - a circuit breaker per endpoint, shared by all workers through PostgreSQL. After `circuit.failure-threshold` consecutive timeouts, connection errors, 5xx or 429 responses it holds that endpoint's deliveries back without spending attempts, then lets exactly one worker probe it, opening for twice as long after each failed probe (ADR 0012);
+  - a bulkhead that caps in-flight requests per endpoint per worker, so a hanging endpoint can't take every worker slot before its circuit opens;
   - 503, never an acknowledgement, while PostgreSQL is unavailable.
 
 Not built yet:
-- M4: circuit breaker, rate limiting, the outbound URL policy against SSRF, key revocation and expiry APIs, tenant suspension and secret rotation.
+- The rest of M4: rate limiting, the outbound URL policy against SSRF, key revocation and expiry APIs, tenant suspension and secret rotation.
 
 Everything else under "Planned scope" is also still to be built. This README is updated as features are built and measured.
+
+**Known limitation (circuit breaker).** While an endpoint's circuit stays open, its deliveries are deferred indefinitely: deferrals don't count as attempts, so they never reach the dead-letter queue. Each deferred delivery is claimed and deferred again about once per open period (at most `circuit.open-cap`), which is wasted claim work if one dead endpoint has a large backlog (ADR 0012, Consequences).
 
 **Known limitation (ADR 0011).** Endpoint signing secrets are stored in plaintext in PostgreSQL, because computing an HMAC needs the original secret. Anyone with read access to the database can read them. They are never logged and never returned after the endpoint is created.
 
