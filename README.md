@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) and M3 (engine reliability) are done. M4 (protection and security) is in progress: the circuit breaker and bulkhead are built.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) and M3 (engine reliability) are done. M4 (protection and security) is in progress: the circuit breaker, bulkhead and rate limits are built.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -24,15 +24,18 @@ What exists today:
   - a delivery log of every attempt, and requeue of a dead-lettered delivery;
   - a circuit breaker per endpoint, shared by all workers through PostgreSQL. After `circuit.failure-threshold` consecutive timeouts, connection errors, 5xx or 429 responses it holds that endpoint's deliveries back without spending attempts, then lets exactly one worker probe it, opening for twice as long after each failed probe (ADR 0012);
   - a bulkhead that caps in-flight requests per endpoint per worker, so a hanging endpoint can't take every worker slot before its circuit opens;
+  - rate limits (ADR 0017), as token buckets: per tenant on ingest and, separately, on the rest of the tenant API, kept in PostgreSQL so they hold across API instances; and per client address on failed authentication, in memory, checked before any key is looked up. Limited requests get 429 with `Retry-After`. The operator can override a tenant's limits;
   - a maximum age for held deliveries: one held back by an open circuit or a full bulkhead for `delivery.max-age` (default 24h, counted from creation or the last requeue) is dead-lettered instead of deferred again, so it can be seen and requeued (ADR 0024);
   - 503, never an acknowledgement, while PostgreSQL is unavailable.
 
 Not built yet:
-- The rest of M4: rate limiting, the outbound URL policy against SSRF, key revocation and expiry APIs, tenant suspension and secret rotation.
+- The rest of M4: the outbound URL policy against SSRF, key revocation and expiry APIs, tenant suspension and secret rotation.
 
 Everything else under "Planned scope" is also still to be built. This README is updated as features are built and measured.
 
 **Known limitation (circuit breaker).** While an endpoint's circuit is open, each deferred delivery is claimed and deferred again about once per open period (at most `circuit.open-cap`), until it is delivered or reaches `delivery.max-age`. That is wasted claim work if one dead endpoint has a large backlog (ADR 0012, Consequences). A delivery dead-lettered for its age has no attempts in the delivery log, because no request was made; the reason is recorded on its engine step.
+
+**Known limitation (rate limits).** The failed-authentication throttle is kept in memory by each API instance, so with several instances an address gets up to that many times the burst. Its map forgets the least recently used address first, so an attacker cycling through many addresses can push others out of it. Each limited tenant request costs one extra database write, and the load tests have not yet measured what that costs a single very busy tenant (ADR 0017).
 
 **Known limitation (ADR 0011).** Endpoint signing secrets are stored in plaintext in PostgreSQL, because computing an HMAC needs the original secret. Anyone with read access to the database can read them. They are never logged and never returned after the endpoint is created.
 
@@ -134,6 +137,7 @@ Every route sends `Authorization: Bearer <key>`. JSON fields are snake_case.
 | Route | Key | Purpose |
 |---|---|---|
 | `POST /admin/v1/tenants`, `GET /admin/v1/tenants` | operator | Create a tenant (returns its first API key, once) and list tenants. Names are unique ignoring case, and a taken name returns 409 |
+| `GET /admin/v1/tenants/{id}/rate-limits`, `PUT/DELETE /admin/v1/tenants/{id}/rate-limits/{limit}` | operator | A tenant's effective `ingest` and `management` limits, and setting (`{"rate": 0.5, "burst": 10}`, rate in requests per second) or removing its override |
 | `POST /v1/endpoints`, `GET /v1/endpoints`, `GET/PATCH/DELETE /v1/endpoints/{id}` | tenant | Endpoint CRUD. `event_types` lists the subscribed types, or `["*"]` for all. Creating an endpoint returns its `whsec_...` signing secret, once |
 | `POST /v1/events` | tenant | Ingest. Headers: `Idempotency-Key` (required) and `Event-Type` (such as `invoice.paid`). The body is any JSON document up to 256 KB, delivered byte for byte. Returns 202 with `event_id`. Repeating the same key and body returns the same event; the same key with a different body or type returns 409 |
 | `GET /v1/events/{id}`, `GET /v1/events/{id}/deliveries` | tenant | An event and its deliveries' statuses |
@@ -141,7 +145,7 @@ Every route sends `Authorization: Bearer <key>`. JSON fields are snake_case.
 | `GET /v1/deliveries/{id}`, `GET /v1/deliveries/{id}/attempts` | tenant | One delivery and its attempt log: HTTP status or error, duration, and the start of the response body |
 | `POST /v1/deliveries/{id}/requeue` | tenant | Requeue a `DEAD_LETTERED` delivery. Returns 202 with the delivery back in `PENDING`, and 409 for any other status. It gets `max-attempts` new attempts, and attempt numbers carry on (ADR 0022) |
 
-Another tenant's resources return 404. A missing, unknown, wrong, revoked or expired key gets 401, and a suspended tenant gets 403. While PostgreSQL is unreachable, every route that needs it, authentication included, returns 503 and acknowledges nothing. Ingest is idempotent, so retrying with the same `Idempotency-Key` is safe.
+Another tenant's resources return 404. A missing, unknown, wrong, revoked or expired key gets 401, and a suspended tenant gets 403. A tenant over its limit gets 429 with `Retry-After` in seconds: `POST /v1/events` spends the `ingest` limit, every other `/v1` route the `management` limit. A client address with too many recent failed authentications gets 429 on every `/v1` and `/admin/v1` route until it cools down. Behind a reverse proxy, set `server.forward-headers-strategy=native` and `server.tomcat.remoteip.internal-proxies` to the proxy's address, so the client address comes from `X-Forwarded-For`; by default the header is ignored, so it can't be spoofed. While PostgreSQL is unreachable, every route that needs it, authentication included, returns 503 and acknowledges nothing. Ingest is idempotent, so retrying with the same `Idempotency-Key` is safe.
 
 In the attempt log, `finished: false` means the outcome is unknown: the attempt is in flight, or its worker died or gave it back on shutdown. An attempt given back on shutdown doesn't count against `max-attempts`, so the next attempt reuses its number. Both rows stay, because the first request may have reached the receiver.
 

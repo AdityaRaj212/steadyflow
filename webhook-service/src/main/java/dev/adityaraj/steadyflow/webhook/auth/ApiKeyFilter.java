@@ -2,11 +2,13 @@ package dev.adityaraj.steadyflow.webhook.auth;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 import dev.adityaraj.steadyflow.engine.DatabaseFailures;
 import dev.adityaraj.steadyflow.webhook.config.ConditionalOnRole;
 import dev.adityaraj.steadyflow.webhook.config.Role;
+import dev.adityaraj.steadyflow.webhook.ratelimit.FailedAuthThrottle;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -22,6 +24,10 @@ import org.springframework.web.filter.OncePerRequestFilter;
  * The one authentication filter (ADR 0008). {@code /v1/**} needs a tenant key; {@code /admin/v1/**} needs
  * the operator key, and tenant keys never reach it. Everything else (health) passes through.
  * The authenticated tenant id is put in a request attribute for controllers.
+ *
+ * <p>Failed authentication is throttled per client address (ADR 0017): an address with too many recent
+ * failures gets 429 before its key is even looked up. The address is the TCP peer unless Tomcat is told to
+ * trust a proxy's {@code X-Forwarded-For} ({@code server.forward-headers-strategy=native}).
  */
 @Component
 @ConditionalOnRole(Role.API)
@@ -33,9 +39,11 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     private static final Log log = LogFactory.getLog(ApiKeyFilter.class);
 
     private final Authenticator authenticator;
+    private final FailedAuthThrottle throttle;
 
-    public ApiKeyFilter(Authenticator authenticator) {
+    public ApiKeyFilter(Authenticator authenticator, FailedAuthThrottle throttle) {
         this.authenticator = authenticator;
+        this.throttle = throttle;
         if (!authenticator.operatorConfigured()) {
             log.warn("steadyflow.operator.key-hash is not set: the operator API (/admin/v1) rejects every request");
         }
@@ -46,12 +54,24 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             throws ServletException, IOException {
         String path = request.getRequestURI().substring(request.getContextPath().length());
         String authorization = request.getHeader(HttpHeaders.AUTHORIZATION);
-        if (path.startsWith("/admin/v1/") || path.equals("/admin/v1")) {
+        boolean operatorPath = path.startsWith("/admin/v1/") || path.equals("/admin/v1");
+        boolean tenantPath = path.startsWith("/v1/") || path.equals("/v1");
+        String address = request.getRemoteAddr();
+        if (operatorPath || tenantPath) {
+            OptionalLong retryAfter = throttle.retryAfterIfBlocked(address);
+            if (retryAfter.isPresent()) {
+                response.setHeader(HttpHeaders.RETRY_AFTER, Long.toString(retryAfter.getAsLong()));
+                reject(response, 429, "rate_limited", "too many failed authentication attempts from this address");
+                return;
+            }
+        }
+        if (operatorPath) {
             if (!authenticator.authenticateOperator(authorization)) {
+                failed(address, "operator");
                 reject(response, HttpServletResponse.SC_UNAUTHORIZED, "unauthenticated", "a valid operator key is required");
                 return;
             }
-        } else if (path.startsWith("/v1/") || path.equals("/v1")) {
+        } else if (tenantPath) {
             Authenticator.Result result;
             try {
                 result = authenticator.authenticateTenant(authorization);
@@ -68,6 +88,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             switch (result) {
                 case Authenticator.Result.Tenant tenant -> request.setAttribute(TENANT_ID, tenant.tenantId());
                 case Authenticator.Result.Unauthenticated u -> {
+                    failed(address, "tenant");
                     reject(response, HttpServletResponse.SC_UNAUTHORIZED, "unauthenticated", "a valid API key is required");
                     return;
                 }
@@ -78,6 +99,13 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             }
         }
         chain.doFilter(request, response);
+    }
+
+    /** Only a wrong or missing key counts. A suspended tenant's valid key (403) is not a guess. */
+    private void failed(String address, String keyKind) {
+        if (throttle.recordFailure(address)) {
+            log.warn("failed authentication throttle engaged: address=" + address + " key=" + keyKind);
+        }
     }
 
     private static void reject(HttpServletResponse response, int status, String code, String message) throws IOException {

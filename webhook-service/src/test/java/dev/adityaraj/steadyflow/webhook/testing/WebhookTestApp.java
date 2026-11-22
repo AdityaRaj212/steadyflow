@@ -33,7 +33,7 @@ public final class WebhookTestApp {
     public static final String OPERATOR_KEY = "operator-key-for-tests-" + UUID.randomUUID();
 
     /** A response with its parsed JSON body (or null when the body is empty). */
-    public record Reply(int status, JsonNode json, String body) {
+    public record Reply(int status, JsonNode json, String body, java.net.http.HttpHeaders headers) {
     }
 
     private static WebhookTestApp instance;
@@ -66,7 +66,15 @@ public final class WebhookTestApp {
                 "--steadyflow.engine.retry.max-attempts=3",
                 "--steadyflow.worker.poll-interval-min=20ms",
                 "--steadyflow.worker.poll-interval-max=100ms",
-                "--steadyflow.http.request-timeout=2s")) {
+                "--steadyflow.http.request-timeout=2s",
+                // Tests poll every 25 ms and share one client address, so the defaults would limit them.
+                // Rate-limit tests set their own limits in an isolated app.
+                "--steadyflow.ratelimit.ingest-rate=100000",
+                "--steadyflow.ratelimit.ingest-burst=100000",
+                "--steadyflow.ratelimit.management-rate=100000",
+                "--steadyflow.ratelimit.management-burst=100000",
+                "--steadyflow.ratelimit.auth-failure-rate=100000",
+                "--steadyflow.ratelimit.auth-failure-burst=100000")) {
             put(args, arg);
         }
         // A test's own settings replace these by key. Passing a key twice would not override: Spring binds
@@ -152,7 +160,7 @@ public final class WebhookTestApp {
             HttpResponse<String> response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
             String text = response.body();
             JsonNode node = text == null || text.isBlank() ? null : json.readTree(text);
-            return new Reply(response.statusCode(), node, text);
+            return new Reply(response.statusCode(), node, text, response.headers());
         } catch (Exception e) {
             throw new AssertionError(method + " " + path + " failed", e);
         }

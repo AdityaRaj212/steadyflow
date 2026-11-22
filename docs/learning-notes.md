@@ -165,3 +165,19 @@ The limit only applies where the delivery would be held back. A delivery that ca
 **Why a bulkhead as well.** A circuit opens only after N failures. A hanging endpoint takes the full HTTP timeout to produce each failure, and meanwhile it could hold every worker slot. The bulkhead is a semaphore per endpoint per worker (default 8 of the worker's 64 slots). A delivery that can't get a slot is deferred briefly. The slot is taken before the circuit is asked, so a worker that wins the probe always has a slot to send it.
 
 **A test-harness lesson.** I let tests start their own app with extra settings, and at first I appended them to the defaults. Spring doesn't let a repeated `--key=value` override the earlier one; it binds both as one comma-separated value, so `request-timeout=2s,10s` failed to start. The settings are now merged by key.
+
+### Rate limiting
+
+**Token bucket in one picture.** A bucket holds up to `burst` tokens and gains `rate` tokens per second. Each request spends one; below one token, the answer is 429. `burst` allows a short spike after a quiet spell, `rate` caps the sustained speed. Nobody adds tokens on a timer: the level is worked out when a request arrives, from how long it has been since the last update (`min(burst, tokens + rate × elapsed)`).
+
+**Why the tenant buckets are in PostgreSQL.** With in-memory buckets and K API instances, every tenant would get K times its limit. One row per tenant and limit, shared by all instances, stays exact. The whole check is one statement: `INSERT ... ON CONFLICT DO UPDATE SET tokens = refilled - 1 ... WHERE refilled >= 1 RETURNING tokens`. When the `WHERE` is false, PostgreSQL neither updates nor returns the row, so "no row back" means 429. The first request inserts the bucket at `burst - 1`.
+
+**Why one statement and not read-then-write.** If I `SELECT` the level, decide in Java and then `UPDATE`, two requests can both read "1 token left" and both spend it. I checked: with a read-then-write version, 20 concurrent requests against a burst of 3 got more than 3 through, and only the concurrency test noticed. In the upsert, the second request waits on the row lock, then sees the first one's result.
+
+**It runs before the ingest transaction, on its own.** The row lock lasts one statement. It sits in a Spring MVC interceptor, which runs after authentication (so the tenant is known) and before the controller. An interceptor, not a filter, so a database outage goes through the normal exception handler and becomes 503.
+
+**`Retry-After`.** A refused bucket has less than one token, so a token is back within `1/rate` seconds. I send `ceil(1/rate)`, an upper bound, which saves a second query. It's never 0, because "retry after 0 seconds" invites a busy loop.
+
+**The failed-auth throttle is in memory, on purpose.** It's keyed by client address, which the attacker chooses. Putting those keys in PostgreSQL would let an attacker make us write rows. It's checked before the key is looked up, so a blocked address can't make us query the database either, and a valid key from that address is blocked too, like fail2ban. It's a least-recently-used map with a size cap, so memory is bounded; the cost is that an attacker cycling addresses can push others out, and with several API instances each one has its own map.
+
+**`X-Forwarded-For` can be spoofed.** Any client can send that header. It may be believed only when the request comes from a proxy we run. I used Tomcat's built-in `RemoteIpValve` (`server.forward-headers-strategy=native` plus `internal-proxies`) instead of parsing it myself, and it's off by default. A test checks that, by default, a fake header doesn't get past the throttle.

@@ -5,6 +5,7 @@ import dev.adityaraj.steadyflow.webhook.event.PayloadTooLargeException;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.springframework.dao.DataAccessException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -54,6 +55,14 @@ class ApiExceptionHandler {
     @ExceptionHandler(PayloadTooLargeException.class)
     ResponseEntity<ApiError> tooLarge(PayloadTooLargeException e) {
         return error(HttpStatus.CONTENT_TOO_LARGE, "payload_too_large", e.getMessage());
+    }
+
+    /** S-13: the client should wait {@code Retry-After} seconds. */
+    @ExceptionHandler(RateLimitedException.class)
+    ResponseEntity<ApiError> rateLimited(RateLimitedException e) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, Long.toString(e.retryAfterSeconds()))
+                .body(new ApiError("rate_limited", e.getMessage()));
     }
 
     /**

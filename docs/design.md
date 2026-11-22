@@ -104,6 +104,7 @@ erDiagram
     STEP_RUN ||--o{ STEP_ATTEMPT : has
     TENANT ||--o{ API_KEY : "authenticates with"
     TENANT ||--o{ RATE_LIMIT_BUCKET : "is limited by"
+    TENANT ||--o{ TENANT_RATE_LIMIT : "may override"
     TENANT ||--o{ ENDPOINT : owns
     ENDPOINT ||--o{ ENDPOINT_SECRET : "signs with"
     ENDPOINT ||--o| ENDPOINT_CIRCUIT : "has state"
@@ -155,7 +156,6 @@ erDiagram
         uuid id PK
         text name "unique, ignoring case (ADR 0021)"
         text status "ACTIVE or SUSPENDED"
-        int rate_limit_override "null uses the default"
     }
     API_KEY {
         uuid id PK
@@ -171,6 +171,12 @@ erDiagram
         text limit_name PK "ingest or management"
         float tokens
         timestamptz updated_at
+    }
+    TENANT_RATE_LIMIT {
+        uuid tenant_id PK
+        text limit_name PK "ingest or management"
+        float rate "tokens per second"
+        int burst
     }
     ENDPOINT {
         uuid id PK
@@ -676,6 +682,14 @@ With an index on `(partition_key, run_at)`, each probe is a short index lookup. 
 
 The limiter sits behind a small `RateLimiter` interface. Tests need a fake with a controllable clock, and option 3 or 4 can later replace the implementation without touching callers.
 
+> **Clarified in Phase 3 (2026-11-21).** Details the design left open, settled while building M4. They change no decision in ADR 0017:
+> - **Which limit a request spends.** `POST /v1/events` spends `ingest`. Every other `/v1` request, reads included, spends `management`. The operator API isn't tenant-limited.
+> - **Overrides** live in their own table, `tenant_rate_limit` (rate and burst per tenant and limit), instead of the single `rate_limit_override` column first drawn on `tenant`, because each limit has two numbers. They are read on every limited request, not cached, so a change applies at once on every instance. The operator sets them with `PUT /admin/v1/tenants/{id}/rate-limits/{limit}`.
+> - **Where the check runs.** The tenant limit runs in a Spring MVC interceptor: after authentication has set the tenant, before the controller opens the ingest transaction. Its database errors therefore reach the same handler as a controller's (503 during an outage, S-7). The failed-authentication throttle runs inside the authentication filter, because it must act before the key is looked up. A request with no key, or a wrong one, counts as a failure; a suspended tenant's valid key does not.
+> - **`Retry-After`.** For a tenant bucket it is `ceil(1 / rate)`: a refused bucket holds less than one token, so that is an upper bound, and it needs no second query. The in-memory throttle knows its level, so it gives the exact wait. Both are at least 1 second.
+> - **Trusted proxies.** Tomcat's `RemoteIpValve` (`server.forward-headers-strategy=native`, `server.tomcat.remoteip.internal-proxies`) decides when `X-Forwarded-For` is believed. It is off by default, so the client address is the TCP peer and the header can't be used to dodge the throttle. Built-in and well tested, so no hand-written parsing.
+> - **The address map** is a least-recently-used map capped at `ratelimit.auth_failure_max_addresses`. An address whose bucket has refilled is dropped.
+
 ### 6.6 Test receiver
 
 A small HTTP server written on the JDK's built-in `com.sun.net.httpserver` (no dependency), in the `chaos` module and packaged as its own container image. It verifies signatures, records every request (event ID, time, attempt), deduplicates on event ID, and can be told to fail, hang or rate-limit per endpoint path. The chaos invariant checker and load tests read its records.
@@ -814,7 +828,7 @@ Every limit and duration is a setting with a default (CLAUDE.md). Defaults are c
 | `outbound.allowlist` | Addresses exempt from the SSRF policy (dev and test only) |
 | `step.execution_timeout` | Default per-step time limit (overridable per step) |
 | `retention.interval`, `retention.completed`, `retention.dead_lettered`, `retention.batch_size` | Clean-up schedule, windows and batch size |
-| `ratelimit.ingest`, `ratelimit.management`, `ratelimit.auth_failures` | Default bucket rate and burst for each limit; tenants can have overrides |
+| `ratelimit.ingest_rate/_burst`, `ratelimit.management_rate/_burst`, `ratelimit.auth_failure_rate/_burst`, `ratelimit.auth_failure_max_addresses` | Default bucket rate and burst for each limit (tenants can have overrides), and how many client addresses the failed-authentication throttle remembers |
 | `operator.key_hash` | SHA-256 of the operator key (F-22) |
 | `shutdown.grace_period`, `db.pool_size` | Shutdown and connection pool |
 

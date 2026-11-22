@@ -40,6 +40,16 @@ steadyflow:
     connect-timeout: 5s
     request-timeout: 10s
     max-response-bytes: 1024     # how much of a receiver's response body is read and logged
+  # Token buckets (ADR 0017): rate = requests per second sustained, burst = how many may arrive at once.
+  # Limited requests get 429 with Retry-After. The operator can override the tenant limits per tenant.
+  ratelimit:
+    ingest-rate: 100             # per tenant, POST /v1/events
+    ingest-burst: 200
+    management-rate: 20          # per tenant, every other /v1 request
+    management-burst: 40
+    auth-failure-rate: 0.1       # per client address: one more failed authentication allowed every 10 s
+    auth-failure-burst: 10
+    auth-failure-max-addresses: 10000  # addresses remembered in memory, least recently used forgotten first
   # Per-endpoint circuit breaker, shared by all workers through PostgreSQL (ADR 0012).
   circuit:
     failure-threshold: 5         # consecutive timeouts, connection errors, 5xx or 429s that open the circuit

@@ -37,6 +37,13 @@ public class TenantRepository {
                 .optional();
     }
 
+    public boolean exists(UUID id) {
+        return jdbc.sql("SELECT EXISTS (SELECT 1 FROM webhook.tenant WHERE id = :id)")
+                .param("id", id)
+                .query(Boolean.class)
+                .single();
+    }
+
     public List<TenantRow> list() {
         return jdbc.sql("SELECT id, name, status, created_at FROM webhook.tenant ORDER BY created_at, id")
                 .query(TenantRepository::row)
