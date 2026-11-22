@@ -58,7 +58,9 @@ class StepTimeoutIT {
                 "--steadyflow.engine.retry.base=100ms",
                 "--steadyflow.engine.retry.max-attempts=2",
                 "--steadyflow.worker.poll-interval-min=20ms",
-                "--steadyflow.worker.poll-interval-max=100ms");
+                "--steadyflow.worker.poll-interval-max=100ms",
+                // The test receiver listens on localhost, which the outbound URL policy refuses (ADR 0018).
+                "--steadyflow.outbound.allowlist=127.0.0.0/8,::1");
         base = URI.create("http://localhost:" + context.getEnvironment().getRequiredProperty("local.server.port"));
     }
 

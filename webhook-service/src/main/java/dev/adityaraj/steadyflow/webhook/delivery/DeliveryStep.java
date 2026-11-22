@@ -17,6 +17,7 @@ import dev.adityaraj.steadyflow.engine.api.StepResult;
 import dev.adityaraj.steadyflow.webhook.circuit.Bulkhead;
 import dev.adityaraj.steadyflow.webhook.circuit.CircuitBreaker;
 import dev.adityaraj.steadyflow.webhook.endpoint.EndpointRepository;
+import dev.adityaraj.steadyflow.webhook.outbound.OutboundPolicy;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 
@@ -24,6 +25,8 @@ import org.apache.commons.logging.LogFactory;
  * The one step of a {@code webhook.delivery} workflow (design.md section 6.3):
  * <ol>
  *   <li>load the delivery, event, endpoint and current secrets (reads only);</li>
+ *   <li>check the destination against the outbound URL policy again, since DNS can change after the endpoint
+ *       was saved (ADR 0018). A refused address dead-letters the delivery without a request;</li>
  *   <li>take a bulkhead slot and ask the endpoint's circuit breaker. Either can defer the delivery, which the
  *       engine doesn't count as an attempt (ADR 0012), until the delivery has been held back for
  *       {@code max-age}: then it is dead-lettered instead (ADR 0024);</li>
@@ -44,16 +47,19 @@ public class DeliveryStep implements StepHandler {
     private final WebhookSender sender;
     private final CircuitBreaker circuit;
     private final Bulkhead bulkhead;
+    private final OutboundPolicy policy;
     private final DeliveryProperties settings;
     private final Clock clock;
 
     public DeliveryStep(DeliveryRepository deliveries, EndpointRepository endpoints, WebhookSender sender,
-                        CircuitBreaker circuit, Bulkhead bulkhead, DeliveryProperties settings, Clock clock) {
+                        CircuitBreaker circuit, Bulkhead bulkhead, OutboundPolicy policy, DeliveryProperties settings,
+                        Clock clock) {
         this.deliveries = deliveries;
         this.endpoints = endpoints;
         this.sender = sender;
         this.circuit = circuit;
         this.bulkhead = bulkhead;
+        this.policy = policy;
         this.settings = settings;
         this.clock = clock;
     }
@@ -76,6 +82,14 @@ public class DeliveryStep implements StepHandler {
         if (keys.isEmpty()) {
             log.error("delivery not sent: endpoint has no current signing secret " + ids(target, context));
             return StepResult.fail("endpoint has no current signing secret").withHook(statusOnly(target, context));
+        }
+
+        // Before the bulkhead and circuit, so a refused destination never takes a slot or claims the probe.
+        // A host that doesn't resolve is left to the HTTP client, which fails, logs the attempt and retries.
+        if (policy.check(URI.create(target.url())) instanceof OutboundPolicy.Verdict.Refused refused) {
+            String error = "destination not allowed: " + refused.reason();
+            log.warn("delivery not sent: " + error + " " + ids(target, context));
+            return StepResult.fail(error).withHook(statusOnly(target, context));
         }
 
         // Take the slot before asking the circuit, so a worker that claims the probe can always send it.

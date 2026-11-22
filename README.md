@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) and M3 (engine reliability) are done. M4 (protection and security) is in progress: the circuit breaker, bulkhead and rate limits are built.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) and M3 (engine reliability) are done. M4 (protection and security) is in progress: the circuit breaker, bulkhead, rate limits and outbound URL policy are built.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -19,6 +19,7 @@ What exists today:
   - an operator API that creates tenants and their first API key;
   - API-key authentication (only SHA-256 hashes are stored);
   - endpoint CRUD with event-type subscriptions;
+  - an outbound URL policy against server-side request forgery (ADR 0018): an endpoint's host is resolved, and any loopback, private, link-local, IPv6 unique-local, carrier-grade NAT, multicast or unspecified address is refused, both when the endpoint is saved (400) and again before each send (the delivery is dead-lettered without a request). Redirects are never followed. `outbound.allowlist` exempts address ranges or hostnames, for development and tests only;
   - `POST /v1/events` with idempotency keys, a 256 KB cap, and fan-out in the same transaction as the event;
   - delivery signed with the [Standard Webhooks](https://www.standardwebhooks.com/) scheme;
   - a delivery log of every attempt, and requeue of a dead-lettered delivery;
@@ -29,13 +30,15 @@ What exists today:
   - 503, never an acknowledgement, while PostgreSQL is unavailable.
 
 Not built yet:
-- The rest of M4: the outbound URL policy against SSRF, key revocation and expiry APIs, tenant suspension and secret rotation.
+- The rest of M4: key revocation and expiry APIs, tenant suspension and secret rotation.
 
 Everything else under "Planned scope" is also still to be built. This README is updated as features are built and measured.
 
 **Known limitation (circuit breaker).** While an endpoint's circuit is open, each deferred delivery is claimed and deferred again about once per open period (at most `circuit.open-cap`), until it is delivered or reaches `delivery.max-age`. That is wasted claim work if one dead endpoint has a large backlog (ADR 0012, Consequences). A delivery dead-lettered for its age has no attempts in the delivery log, because no request was made; the reason is recorded on its engine step.
 
 **Known limitation (rate limits).** The failed-authentication throttle is kept in memory by each API instance, so with several instances an address gets up to that many times the burst. Its map forgets the least recently used address first, so an attacker cycling through many addresses can push others out of it. Each limited tenant request costs one extra database write, and the load tests have not yet measured what that costs a single very busy tenant (ADR 0017).
+
+**Known limitation (outbound URL policy, DNS rebinding).** The HTTP client looks the host up again when it connects, so a hostile DNS server can answer our check with a public address and the client with a private one. The JVM's DNS cache (30 seconds by default) usually gives both lookups the same answer, which narrows the gap without closing it. Spring Boot 4.1's `InetAddressFilter` was tested as a fix (ADR 0018) and has the same gap with the JDK client. A production deployment should send webhooks through a filtering egress proxy, or run workers on a network that can't reach internal services.
 
 **Known limitation (ADR 0011).** Endpoint signing secrets are stored in plaintext in PostgreSQL, because computing an HMAC needs the original secret. Anyone with read access to the database can read them. They are never logged and never returned after the endpoint is created.
 

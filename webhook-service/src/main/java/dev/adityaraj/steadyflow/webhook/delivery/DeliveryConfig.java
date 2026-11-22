@@ -15,6 +15,7 @@ import dev.adityaraj.steadyflow.webhook.circuit.CircuitProperties;
 import dev.adityaraj.steadyflow.webhook.circuit.CircuitRepository;
 import dev.adityaraj.steadyflow.webhook.config.EngineProperties;
 import dev.adityaraj.steadyflow.webhook.endpoint.EndpointRepository;
+import dev.adityaraj.steadyflow.webhook.outbound.OutboundPolicy;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -62,9 +63,9 @@ public class DeliveryConfig {
 
     @Bean
     DeliveryStep deliveryStep(DeliveryRepository deliveries, EndpointRepository endpoints, WebhookSender sender,
-                              CircuitBreaker circuitBreaker, Bulkhead bulkhead, DeliveryProperties settings,
-                              Clock clock) {
-        return new DeliveryStep(deliveries, endpoints, sender, circuitBreaker, bulkhead, settings, clock);
+                              CircuitBreaker circuitBreaker, Bulkhead bulkhead, OutboundPolicy policy,
+                              DeliveryProperties settings, Clock clock) {
+        return new DeliveryStep(deliveries, endpoints, sender, circuitBreaker, bulkhead, policy, settings, clock);
     }
 
     @Bean

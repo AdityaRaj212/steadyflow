@@ -74,7 +74,10 @@ public final class WebhookTestApp {
                 "--steadyflow.ratelimit.management-rate=100000",
                 "--steadyflow.ratelimit.management-burst=100000",
                 "--steadyflow.ratelimit.auth-failure-rate=100000",
-                "--steadyflow.ratelimit.auth-failure-burst=100000")) {
+                "--steadyflow.ratelimit.auth-failure-burst=100000",
+                // The test receiver listens on localhost. example.com is what endpoint tests register, and
+                // allowlisting it by name means they need no DNS. Everything else meets the real policy.
+                "--steadyflow.outbound.allowlist=127.0.0.0/8,::1,example.com")) {
             put(args, arg);
         }
         // A test's own settings replace these by key. Passing a key twice would not override: Spring binds

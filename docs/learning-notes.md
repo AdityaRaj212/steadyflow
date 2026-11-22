@@ -181,3 +181,17 @@ The limit only applies where the delivery would be held back. A delivery that ca
 **The failed-auth throttle is in memory, on purpose.** It's keyed by client address, which the attacker chooses. Putting those keys in PostgreSQL would let an attacker make us write rows. It's checked before the key is looked up, so a blocked address can't make us query the database either, and a valid key from that address is blocked too, like fail2ban. It's a least-recently-used map with a size cap, so memory is bounded; the cost is that an attacker cycling addresses can push others out, and with several API instances each one has its own map.
 
 **`X-Forwarded-For` can be spoofed.** Any client can send that header. It may be believed only when the request comes from a proxy we run. I used Tomcat's built-in `RemoteIpValve` (`server.forward-headers-strategy=native` plus `internal-proxies`) instead of parsing it myself, and it's off by default. A test checks that, by default, a fake header doesn't get past the throttle.
+
+### Outbound URL policy (SSRF)
+
+**What SSRF is.** The tenant gives us a URL and our server makes the request. So an attacker can register `http://169.254.169.254/latest/meta-data/` (the cloud's instance metadata, often holding credentials) or `http://10.0.0.5:5432/`, and make our server talk to our own network. The defence: resolve the host and refuse internal addresses, on save and again before each send.
+
+**Judge the resolved bytes, not the text.** There are many ways to write 127.0.0.1: `2130706433`, `::ffff:127.0.0.1`, `64:ff9b::7f00:1` (NAT64), and whatever the OS resolver accepts. A blocklist of strings always misses one. Whatever the text, the client connects to an address, so the code resolves the host and checks every address it gets back against a table of ranges. Every one, because the client may use any of them.
+
+**`isSiteLocalAddress` is a trap for IPv6.** It means `fec0::/10`, which was deprecated in 2004. The real private IPv6 range is unique-local `fc00::/7` (AWS metadata is `fd00:ec2::254`). Carrier-grade NAT `100.64.0.0/10` has no JDK method at all. So the ranges are written out, and a deliberately broken version without `fc00::/7` failed four tests.
+
+**Redirects.** If we followed redirects, a public endpoint could answer `302 Location: http://169.254.169.254/` and we would follow it past the check. The JDK client never follows them unless told to; the test makes a receiver answer 302 and checks the `Location` is never requested.
+
+**DNS is a network call, so it stays out of transactions.** The first draft checked the URL inside `@Transactional create()`. Spring opens the transaction (and holds a pooled connection) when the method is entered, so a slow DNS server would have held a database connection. Now the check runs first and only the writes run in a `TransactionTemplate`.
+
+**DNS rebinding, measured.** Our check resolves the host, then the HTTP client resolves it again. A hostile DNS server can answer "public" first and "127.0.0.1" second. I tested Spring Boot's `InetAddressFilter`, which ADR 0018 hoped would close this. With the JDK client it is a `ProxySelector` that does its own lookup before the request, so it has the same gap: with the JVM's DNS cache off, a fake resolver got a filtered request through to a local server. With the default 30-second cache both checks held, because the client reused the checked answer. The cache narrows the gap; an egress proxy closes it, because it checks the address it actually connects to.

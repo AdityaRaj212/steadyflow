@@ -35,6 +35,11 @@ steadyflow:
     key-hash:
   ingest:
     max-payload-bytes: 262144    # 256 KB (requirements)
+  # Outbound URL policy against SSRF (ADR 0018). Webhooks are never sent to loopback, private, link-local,
+  # unique-local, carrier-grade NAT, multicast or unspecified addresses. The allowlist exempts address ranges
+  # (127.0.0.0/8, ::1) or hostnames (receiver), for local development and tests only: keep it empty in production.
+  outbound:
+    allowlist:
   # Outbound webhook calls (ADR 0015).
   http:
     connect-timeout: 5s

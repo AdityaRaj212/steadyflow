@@ -11,14 +11,17 @@ import dev.adityaraj.steadyflow.webhook.api.BadRequestException;
 import dev.adityaraj.steadyflow.webhook.api.NotFoundException;
 import dev.adityaraj.steadyflow.webhook.delivery.SigningSecret;
 import dev.adityaraj.steadyflow.webhook.event.EventType;
+import dev.adityaraj.steadyflow.webhook.outbound.OutboundPolicy;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Endpoint management (F-7). URLs are checked for shape here; the outbound address policy against
- * SSRF (ADR 0018) is added in milestone M4.
+ * Endpoint management (F-7). A URL is checked for shape, then against the outbound address policy against
+ * SSRF (ADR 0018). That check resolves the host, which is a network call, so it runs before the transaction:
+ * only the writes are inside one (CLAUDE.md: never hold a transaction open during a network call).
  */
 @Service
 public class EndpointService {
@@ -36,20 +39,26 @@ public class EndpointService {
     private static final int MAX_EVENT_TYPES = 50;
 
     private final EndpointRepository endpoints;
+    private final OutboundPolicy policy;
+    private final TransactionTemplate transaction;
 
-    public EndpointService(EndpointRepository endpoints) {
+    public EndpointService(EndpointRepository endpoints, OutboundPolicy policy, PlatformTransactionManager transactions) {
         this.endpoints = endpoints;
+        this.policy = policy;
+        this.transaction = new TransactionTemplate(transactions);
     }
 
-    @Transactional
     public Created create(UUID tenantId, String url, List<String> eventTypes) {
-        String checkedUrl = checkUrl(url);
+        String checkedUrl = checkDestination(tenantId, checkUrl(url));
         List<String> types = checkEventTypes(eventTypes);
-        EndpointRepository.EndpointRow row = endpoints.insert(UUID.randomUUID(), tenantId, checkedUrl, types);
-        SigningSecret secret = SigningSecret.generate();
-        endpoints.insertSecret(UUID.randomUUID(), row.id(), secret.key());
-        log.info("endpoint created: tenant=" + tenantId + " endpoint=" + row.id());
-        return new Created(row, secret);
+        Created created = transaction.execute(status -> {
+            EndpointRepository.EndpointRow row = endpoints.insert(UUID.randomUUID(), tenantId, checkedUrl, types);
+            SigningSecret secret = SigningSecret.generate();
+            endpoints.insertSecret(UUID.randomUUID(), row.id(), secret.key());
+            return new Created(row, secret);
+        });
+        log.info("endpoint created: tenant=" + tenantId + " endpoint=" + created.endpoint().id());
+        return created;
     }
 
     public EndpointRepository.EndpointRow get(UUID tenantId, UUID id) {
@@ -60,16 +69,34 @@ public class EndpointService {
         return endpoints.list(tenantId);
     }
 
-    @Transactional
     public EndpointRepository.EndpointRow update(UUID tenantId, UUID id, Patch patch) {
-        EndpointRepository.EndpointRow current = get(tenantId, id);
-        String url = patch.url() == null ? current.url() : checkUrl(patch.url());
-        List<String> types = patch.eventTypes() == null ? current.eventTypes() : checkEventTypes(patch.eventTypes());
-        boolean enabled = patch.enabled() == null ? current.enabled() : patch.enabled();
-        EndpointRepository.EndpointRow updated = endpoints.update(tenantId, id, url, types, enabled)
-                .orElseThrow(() -> new NotFoundException("endpoint"));
-        log.info("endpoint updated: tenant=" + tenantId + " endpoint=" + id + " enabled=" + enabled);
+        // Validated first, so a refused URL never reaches the transaction.
+        String newUrl = patch.url() == null ? null : checkDestination(tenantId, checkUrl(patch.url()));
+        List<String> newTypes = patch.eventTypes() == null ? null : checkEventTypes(patch.eventTypes());
+        EndpointRepository.EndpointRow updated = transaction.execute(status -> {
+            EndpointRepository.EndpointRow current = get(tenantId, id);
+            return endpoints.update(tenantId, id, newUrl == null ? current.url() : newUrl,
+                            newTypes == null ? current.eventTypes() : newTypes,
+                            patch.enabled() == null ? current.enabled() : patch.enabled())
+                    .orElseThrow(() -> new NotFoundException("endpoint"));
+        });
+        log.info("endpoint updated: tenant=" + tenantId + " endpoint=" + id + " enabled=" + updated.enabled());
         return updated;
+    }
+
+    /** ADR 0018. A host that doesn't resolve is refused too: an endpoint must be reachable when it's saved. */
+    private String checkDestination(UUID tenantId, String url) {
+        switch (policy.check(URI.create(url))) {
+            case OutboundPolicy.Verdict.Allowed allowed -> {
+                return url;
+            }
+            case OutboundPolicy.Verdict.Refused refused -> {
+                log.warn("endpoint url refused by the outbound policy: tenant=" + tenantId + " " + refused.reason());
+                throw new BadRequestException("url is not allowed: " + refused.reason());
+            }
+            case OutboundPolicy.Verdict.Unresolvable unresolvable ->
+                    throw new BadRequestException("url is not reachable: " + unresolvable.reason());
+        }
     }
 
     public void delete(UUID tenantId, UUID id) {

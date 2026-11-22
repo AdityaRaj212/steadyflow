@@ -25,6 +25,9 @@ x-app-env: &app-env
   SPRING_DATASOURCE_USERNAME: steadyflow
   SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
   STEADYFLOW_OPERATOR_KEY_HASH: ${OPERATOR_KEY_HASH:?set OPERATOR_KEY_HASH in .env, see .env.example}
+  # The test receiver has a private Docker address, which the outbound URL policy refuses (ADR 0018).
+  # Exempt that one hostname, not the whole Docker network, so the database stays unreachable as a webhook.
+  STEADYFLOW_OUTBOUND_ALLOWLIST: receiver
 
 services:
   postgres:
