@@ -196,6 +196,36 @@ public final class ChaosStack implements AutoCloseable {
         return DriverManager.getConnection(url, DB_USER, DB_PASSWORD);
     }
 
+    /** The single number {@code sql} returns, from a new connection. */
+    public long count(String sql) throws SQLException {
+        try (Connection db = connect()) {
+            return InvariantChecker.count(db, sql);
+        }
+    }
+
+    /** Waits until {@code sql} returns at least {@code minimum}; fails the test after {@code timeout}. */
+    public void awaitAtLeast(String sql, long minimum, Duration timeout) throws SQLException {
+        Instant deadline = Instant.now().plus(timeout);
+        long last;
+        while ((last = count(sql)) < minimum) {
+            if (Instant.now().isAfter(deadline)) {
+                throw new AssertionError("waited " + timeout + " for at least " + minimum + ", last saw " + last + ": " + sql.strip());
+            }
+            sleep(Duration.ofMillis(100));
+        }
+    }
+
+    /**
+     * The database's clock. Scenario timestamps are compared with {@code started_at} and {@code finished_at},
+     * which the database writes, so they come from the same clock rather than this machine's.
+     */
+    public Instant dbNow() throws SQLException {
+        try (Connection db = connect(); var query = db.prepareStatement("SELECT now()"); var rs = query.executeQuery()) {
+            rs.next();
+            return rs.getTimestamp(1).toInstant();
+        }
+    }
+
     private int hostPort(GenericContainer<?> container, int port) {
         Ports.Binding[] bindings = docker.inspectContainerCmd(container.getContainerId()).exec()
                 .getNetworkSettings().getPorts().getBindings().get(ExposedPort.tcp(port));
@@ -252,7 +282,7 @@ public final class ChaosStack implements AutoCloseable {
         return "worker-" + (workers.indexOf(container) + 1);
     }
 
-    static void sleep(Duration duration) {
+    public static void sleep(Duration duration) {
         try {
             Thread.sleep(duration);
         } catch (InterruptedException e) {

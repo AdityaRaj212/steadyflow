@@ -69,6 +69,18 @@ class InvariantCheckerChaosIT {
         assertFails("INV-2", check("checker-twice-completed", workload.accepted()));
         update("DELETE FROM engine.step_attempt WHERE id = " + zombie);
 
+        // INV-2: a result recorded after a newer claim had started. Here the newer claim's attempt row is made
+        // up, starting a second before the completed attempt finished: what a zombie's late write that landed
+        // before the new owner's result leaves. Nothing else is wrong, so only the ordering check can see it.
+        String newer = single("""
+                INSERT INTO engine.step_attempt (workflow_id, step_index, attempt, worker_id, started_at)
+                SELECT workflow_id, step_index, attempt + 100, 'new-owner', finished_at - interval '1 second'
+                FROM engine.step_attempt WHERE workflow_id = '%s' AND outcome = 'COMPLETED'
+                RETURNING id::text
+                """.formatted(workflow));
+        assertFails("INV-2", check("checker-late-write", workload.accepted()));
+        update("DELETE FROM engine.step_attempt WHERE id = " + newer);
+
         // INV-2: a second successful attempt in the delivery log.
         String second = single("""
                 INSERT INTO webhook.delivery_attempt (delivery_id, attempt_no, duration_ms, http_status)

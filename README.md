@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability) and M4 (protection and security) are done. M5 (chaos suite and metrics) is in progress: the chaos harness, the invariant checker and scenario S-1 (worker crash) are built.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability) and M4 (protection and security) are done. M5 (chaos suite and metrics) is in progress: the chaos harness, the invariant checker and scenarios S-1 (worker crash), S-2 (stalled worker) and S-8 (lost acknowledgement) are built.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -31,6 +31,8 @@ What exists today:
 - **Chaos suite (M5, in progress).** JUnit tests that start PostgreSQL, the test receiver, an API container and worker containers built from this checkout, inject a fault through Docker, and then run an invariant checker against the database and the receiver's records. It prints PASS or FAIL for each invariant in requirements section 4, plus the number of duplicate deliveries, which at-least-once delivery permits. Built so far:
   - the checker, with a test that breaks the database one way at a time and expects the matching invariant to fail;
   - S-1: a worker is killed with SIGKILL in the middle of deliveries, and the other worker takes its work over once the leases expire.
+  - S-2: a worker is frozen with `docker pause` past its lease while holding deliveries. The other worker takes them over, and when the frozen worker wakes, none of its late results is recorded; it then goes on working normally.
+  - S-8: the receiver applies deliveries but answers after the sender's timeout, so the acknowledgement is lost. Each such delivery is sent again with the same `webhook-id`, and the receiver counts exactly one duplicate per timed-out attempt.
 
 Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
 

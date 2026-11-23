@@ -140,8 +140,9 @@ public final class InvariantChecker {
 
     /**
      * INV-2: no step result is recorded twice, and no late write from a worker that lost its lease got in.
-     * A fenced-off late write would show up as a second completed attempt, a second 2xx in the delivery log,
-     * or a delivery status that disagrees with its workflow.
+     * A late write that slipped past the fence would show up as a second completed attempt, a second 2xx in
+     * the delivery log, a delivery status that disagrees with its workflow, or, if it landed before the new
+     * owner's result, as an attempt finished after a newer claim of the same step had started.
      */
     private Result recordedOnce(Connection db) throws SQLException {
         long twiceCompleted = count(db, """
@@ -163,11 +164,22 @@ public final class InvariantChecker {
                 WHERE  (d.status = 'DELIVERED') <> (w.status = 'COMPLETED')
                    OR  (d.status = 'DEAD_LETTERED') <> (w.status = 'DEAD_LETTERED')
                 """);
-        boolean passed = twiceCompleted == 0 && completedWithoutOne == 0 && twiceSucceeded == 0 && disagree == 0;
+        // Every claim moves the task's token, and a result is recorded only while the token is unchanged. So an
+        // attempt's result (finished_at, the recording transaction's start) always precedes the next claim's
+        // first write (the newer attempt's started_at). Both times come from the database's clock.
+        long lateWrites = count(db, """
+                SELECT count(*) FROM engine.step_attempt a
+                JOIN   engine.step_attempt b ON b.workflow_id = a.workflow_id AND b.step_index = a.step_index
+                                            AND b.attempt > a.attempt
+                WHERE  a.finished_at > b.started_at
+                """);
+        boolean passed = twiceCompleted == 0 && completedWithoutOne == 0 && twiceSucceeded == 0 && disagree == 0
+                && lateWrites == 0;
         return new Result("INV-2", "no step result recorded twice, no late write accepted", passed,
                 "steps completed twice " + twiceCompleted + ", completed steps without exactly one completed attempt "
                         + completedWithoutOne + ", deliveries with two 2xx attempts " + twiceSucceeded
-                        + ", deliveries whose status disagrees with their workflow " + disagree);
+                        + ", deliveries whose status disagrees with their workflow " + disagree
+                        + ", results recorded after a newer claim started " + lateWrites);
     }
 
     /**
@@ -228,7 +240,7 @@ public final class InvariantChecker {
     }
 
     /** The single number a query returns. */
-    public static long count(Connection db, String sql) throws SQLException {
+    static long count(Connection db, String sql) throws SQLException {
         try (PreparedStatement query = db.prepareStatement(sql); ResultSet rs = query.executeQuery()) {
             rs.next();
             return rs.getLong(1);

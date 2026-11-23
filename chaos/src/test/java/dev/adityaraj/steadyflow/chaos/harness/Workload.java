@@ -69,6 +69,13 @@ public final class Workload {
         return accepted.size() - before;
     }
 
+    /** Switches every endpoint of this workload to {@code mode} at the receiver: OK, FAIL or HANG. */
+    public void setMode(String mode) {
+        for (Tenant tenant : tenants) {
+            tenant.endpoints().forEach(endpoint -> receiver.setMode(endpoint, mode));
+        }
+    }
+
     /** Accepted event ids, each with the number of deliveries it must have (one per subscribed endpoint). */
     public Map<String, Integer> accepted() {
         return Map.copyOf(accepted);
