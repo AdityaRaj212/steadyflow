@@ -180,6 +180,22 @@ public final class ChaosStack implements AutoCloseable {
         }
     }
 
+    // ---- Container state ----
+
+    /** Docker's view of a container: whether it runs, when its current process started, and how the last one ended. */
+    public record State(boolean running, String startedAt, Long exitCode) {
+    }
+
+    public State state(GenericContainer<?> container) {
+        var state = docker.inspectContainerCmd(container.getContainerId()).exec().getState();
+        return new State(Boolean.TRUE.equals(state.getRunning()), state.getStartedAt(), state.getExitCodeLong());
+    }
+
+    /** Lines of the container's log, across restarts, that contain {@code text}. */
+    public static long logLines(GenericContainer<?> container, String text) {
+        return container.getLogs().lines().filter(line -> line.contains(text)).count();
+    }
+
     // ---- Addresses from the host, read from docker inspect every time ----
 
     public URI apiBase() {
@@ -269,7 +285,8 @@ public final class ChaosStack implements AutoCloseable {
         }
     }
 
-    private String name(GenericContainer<?> container) {
+    /** postgres, receiver, api or worker-N. */
+    public String name(GenericContainer<?> container) {
         if (container == postgres) {
             return "postgres";
         }

@@ -30,9 +30,16 @@ public final class Api {
     }
 
     public Reply send(String method, String path, String bearer, Map<String, String> headers, Object body) {
+        URI target;
+        try {
+            target = base.get().resolve(path);
+        } catch (IllegalStateException e) {
+            // The API container is stopped, so it has no host port: to a client, that is no response.
+            return new Reply(0, null, e.getMessage());
+        }
         try {
             String text = body == null ? null : body instanceof String s ? s : JSON.writeValueAsString(body);
-            HttpRequest.Builder request = HttpRequest.newBuilder(base.get().resolve(path)).timeout(Duration.ofSeconds(10))
+            HttpRequest.Builder request = HttpRequest.newBuilder(target).timeout(Duration.ofSeconds(10))
                     .method(method, text == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(text));
             if (bearer != null) {
                 request.header("Authorization", "Bearer " + bearer);

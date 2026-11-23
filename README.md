@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability) and M4 (protection and security) are done. M5 (chaos suite and metrics) is in progress: the chaos harness, the invariant checker and scenarios S-1 (worker crash), S-2 (stalled worker) and S-8 (lost acknowledgement) are built.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability) and M4 (protection and security) are done. M5 (chaos suite and metrics) is in progress: the chaos harness, the invariant checker and scenarios S-1 (worker crash), S-2 (stalled worker), S-5 (persistent endpoint failure), S-6 (full restart), S-7 (database outage), S-8 (lost acknowledgement) and S-12 (all workers down) are built. Metrics and the repeated-run script are next.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -32,7 +32,11 @@ What exists today:
   - the checker, with a test that breaks the database one way at a time and expects the matching invariant to fail;
   - S-1: a worker is killed with SIGKILL in the middle of deliveries, and the other worker takes its work over once the leases expire.
   - S-2: a worker is frozen with `docker pause` past its lease while holding deliveries. The other worker takes them over, and when the frozen worker wakes, none of its late results is recorded; it then goes on working normally.
+  - S-5: one endpoint hangs on every request while four others stay healthy. No worker ever has more requests open to it than the bulkhead allows, its circuit opens and defers its deliveries, and no healthy delivery waits as long as one request timeout. When the endpoint recovers, its deferred deliveries go out.
+  - S-6: the API and both workers get SIGTERM together, then PostgreSQL is stopped, and everything is started again. Each container exits by itself within Docker's deadline, the workers hand their unfinished tasks back instead of leaving them to expire, and nothing accepted is lost.
+  - S-7: PostgreSQL is stopped cleanly, and later killed with SIGKILL, for 10 s each while events keep arriving. The API answers 503 (or 202 for what it committed), the worker processes keep running without a restart, and every invariant holds once the database is back.
   - S-8: the receiver applies deliveries but answers after the sender's timeout, so the acknowledgement is lost. Each such delivery is sent again with the same `webhook-id`, and the receiver counts exactly one duplicate per timed-out attempt.
+  - S-12: both workers are killed for a minute while the API keeps accepting events and scheduled retries come due. Nothing runs meanwhile; when the workers return, every queued task runs.
 
 Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
 
@@ -127,7 +131,7 @@ export OPERATOR_KEY=<the key whose SHA-256 you put in .env>
 deploy/e2e-smoke.sh         # needs curl and jq; ends with "PASS: event ... delivered, verified and logged"
 ```
 
-Run the chaos suite (M5). It builds the application and test-receiver images with `docker build` (tagged `:chaos`), starts its own containers, and writes one report per scenario, with every container's log, to `chaos/target/chaos-reports/`. Short leases and retries keep each scenario to about a minute:
+Run the chaos suite (M5). It builds the application and test-receiver images with `docker build` (tagged `:chaos`), starts its own containers, and writes one report per scenario, with every container's log, to `chaos/target/chaos-reports/`. Short leases and retries keep most scenarios to about a minute; S-12 keeps the workers down for a full minute on top of that:
 
 ```sh
 ./mvnw -pl chaos verify -Pchaos

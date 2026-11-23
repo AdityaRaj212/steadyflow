@@ -123,8 +123,8 @@ class StalledWorkerChaosIT {
                         "worker-1 was frozen for " + Duration.between(pausedAt, unpausedAt).toMillis() / 1000.0
                                 + " s by the database clock, with " + frozenAttempts + " attempts in progress",
                         takenOverWhileFrozen + " of them were claimed by worker-2 while worker-1 was frozen",
-                        "worker-1's log after waking: " + count(worker1, "lease lost, result discarded")
-                                + " results rejected by the fence, " + count(worker1, "lease lost while the step ran")
+                        "worker-1's log after waking: " + ChaosStack.logLines(worker1, "lease lost, result discarded")
+                                + " results rejected by the fence, " + ChaosStack.logLines(worker1, "lease lost while the step ran")
                                 + " steps stopped because a heartbeat found the lease lost first",
                         workload.accepted().size() + " events accepted, " + workload.rejected() + " not accepted"));
         assertThat(report.passed()).as(report.render()).isTrue();
@@ -154,10 +154,6 @@ class StalledWorkerChaosIT {
     }
 
     private static long lostLeaseLines(GenericContainer<?> worker) {
-        return count(worker, "lease lost, result discarded") + count(worker, "lease lost while the step ran");
-    }
-
-    private static long count(GenericContainer<?> container, String text) {
-        return container.getLogs().lines().filter(line -> line.contains(text)).count();
+        return ChaosStack.logLines(worker, "lease lost, result discarded") + ChaosStack.logLines(worker, "lease lost while the step ran");
     }
 }
