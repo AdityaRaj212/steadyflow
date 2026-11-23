@@ -809,6 +809,22 @@ After every chaos scenario, the invariant checker in the `chaos` module checks t
 
 **Chaos mechanics.** Tests start PostgreSQL, worker containers built from the app image, and the test receiver on one Docker network using Testcontainers. Faults are injected through Docker: kill (SIGKILL), pause (freezes the process), and stop or start PostgreSQL. Workers reach PostgreSQL by network alias, so a restart doesn't change the address they use. The exact Testcontainers calls for kill and pause will be confirmed against its documentation in Phase 2. **Rejected:** shell scripts around `docker compose`, because checking invariants in bash is fragile, and JUnit gives readable PASS/FAIL reports.
 
+> **Settled in Phase 3 (2026-11-23), the ADR 0019 spike.** A throwaway program against Testcontainers 2.0.5, outside the build, tried each fault through the Docker client that Testcontainers hands out (`DockerClientFactory.instance().client()`, docker-java 3.7.1, already on the test classpath).
+> - **Every fault works through that client, so the `docker` CLI isn't needed for them.** Pause froze the test receiver (requests timed out) and unpause brought it back. SIGKILL left exit code 137, and the container started again. PostgreSQL stopped in under 0.1 s, and accepted connections again about 250 ms after a start, after both a clean stop and a SIGKILL.
+> - **Network aliases survive a restart.** That's why workers address PostgreSQL by alias.
+> - **The host port does not survive a restart.** Docker gives the container a new one, while Testcontainers' `getMappedPort` still returns the old one. The harness therefore reads the port from `inspect` after a restart, for its own JDBC and HTTP calls from the host.
+> - **The application image is built with the `docker` CLI (BuildKit), as Compose does.** Testcontainers' `ImageFromDockerfile` couldn't build `deploy/Dockerfile`: its client was still blocked sending the build context after 37 minutes, and no image was produced. The Dockerfile also needs BuildKit for its Maven cache mount.
+
+> **Built in Phase 3 (2026-11-23), M5 slice 1.** The harness lives in `chaos/src/test` and runs with `-Pchaos`. Each scenario starts its own PostgreSQL, test receiver, API container and named worker containers (`worker-1`, ...), so the engine's worker ids show which worker owned each attempt. Leases are 5 s and retries start at 200 ms in these runs, so a scenario takes about a minute. The checker waits until no task is queued and no workflow or delivery is open, then checks the invariants as follows:
+> - **INV-1:** every event the API accepted (202) is stored with one delivery per subscribed endpoint. No workflow or delivery is left open, and no task is left queued.
+> - **INV-2:** no step has two completed attempts, and every completed step has exactly one. No delivery has two 2xx attempts. Every delivery's status agrees with its workflow's. A late write that got past the fence would break one of these.
+> - **INV-3:** the receiver never got more requests for a delivery than the delivery log has attempt rows, and every DELIVERED delivery was accepted by the receiver at least once.
+> - **INV-4:** duplicates are counted from the receiver's records and reported; they never fail a run.
+> - **INV-5:** not applicable, because the delivery workflow has no compensation.
+> - **SIG** (not in the requirements): every request the receiver got had a valid signature.
+>
+> The checker is tested too: after a healthy run, `InvariantCheckerChaosIT` breaks the database one way at a time and expects the matching invariant to fail.
+
 ## 9. Observability
 
 Metrics are recorded with Micrometer and exposed through Spring Boot Actuator. Proposed names:

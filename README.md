@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) M3 (engine reliability) and M4 (protection and security) are done. Next is M5 (chaos suite and metrics).**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability) and M4 (protection and security) are done. M5 (chaos suite and metrics) is in progress: the chaos harness, the invariant checker and scenario S-1 (worker crash) are built.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -28,6 +28,9 @@ What exists today:
   - rate limits (ADR 0017), as token buckets: per tenant on ingest and, separately, on the rest of the tenant API, kept in PostgreSQL so they hold across API instances; and per client address on failed authentication, in memory, checked before any key is looked up. Limited requests get 429 with `Retry-After`. The operator can override a tenant's limits;
   - a maximum age for held deliveries: one held back by an open circuit or a full bulkhead for `delivery.max-age` (default 24h, counted from creation or the last requeue) is dead-lettered instead of deferred again, so it can be seen and requeued (ADR 0024);
   - 503, never an acknowledgement, while PostgreSQL is unavailable.
+- **Chaos suite (M5, in progress).** JUnit tests that start PostgreSQL, the test receiver, an API container and worker containers built from this checkout, inject a fault through Docker, and then run an invariant checker against the database and the receiver's records. It prints PASS or FAIL for each invariant in requirements section 4, plus the number of duplicate deliveries, which at-least-once delivery permits. Built so far:
+  - the checker, with a test that breaks the database one way at a time and expects the matching invariant to fail;
+  - S-1: a worker is killed with SIGKILL in the middle of deliveries, and the other worker takes its work over once the leases expire.
 
 Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
 
@@ -120,6 +123,12 @@ Take one event end to end (M2's acceptance test). The script prints ids only, ne
 ```sh
 export OPERATOR_KEY=<the key whose SHA-256 you put in .env>
 deploy/e2e-smoke.sh         # needs curl and jq; ends with "PASS: event ... delivered, verified and logged"
+```
+
+Run the chaos suite (M5). It builds the application and test-receiver images with `docker build` (tagged `:chaos`), starts its own containers, and writes one report per scenario, with every container's log, to `chaos/target/chaos-reports/`. Short leases and retries keep each scenario to about a minute:
+
+```sh
+./mvnw -pl chaos verify -Pchaos
 ```
 
 Watch M3's reliability behaviour happen, with a live view of the database. In one terminal, run

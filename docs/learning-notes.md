@@ -223,3 +223,19 @@ The limit only applies where the delivery would be held back. A delivery that ca
 **The race the row lock prevents.** Two rotations at once, each in READ COMMITTED: each `UPDATE` of the older secrets uses a snapshot from when its statement started, so neither sees the other's newly inserted secret, and both new secrets end up with no expiry. `SELECT ... FOR UPDATE` on the endpoint row makes the second rotation wait for the first to commit; its later statements then see the first one's secret. The concurrency test runs 8 rotations at once. With the lock removed it failed in each of 4 runs.
 
 **Rolling back by throwing.** The limit is checked after the older secrets' expiries are shortened, inside the same `TransactionTemplate`. Throwing the 409 rolls the shortening back, so a refused rotation changes nothing, and the test checks exactly that.
+
+## M5. Chaos suite and metrics
+
+### The chaos harness and the invariant checker
+
+**Why real containers, not threads in one JVM.** The faults that matter are about processes: SIGKILL gives a worker no chance to run `finally` blocks or shutdown hooks, and `docker pause` freezes every thread at once, its heartbeat thread included. You can't fake either faithfully inside one JVM. So each scenario runs the real image, built from the checkout, as separate API and worker containers, with PostgreSQL and the test receiver on one Docker network.
+
+**What the spike settled.** Faults go through the Docker client that Testcontainers already ships (kill, pause, stop, start), so no new library and no dependence on the `docker` CLI for them. The image, though, is built with the CLI, because Testcontainers' `ImageFromDockerfile` got stuck sending the build context, and our Dockerfile needs BuildKit for its Maven cache. One trap: a restarted container gets a *new* host port, and Testcontainers' `getMappedPort` keeps returning the old one. So the harness asks Docker (`inspect`) for the port every time it connects.
+
+**Checking invariants instead of a particular outcome.** After a fault, "what exactly happens" depends on timing: which tasks the dead worker held, which requests were mid-flight. So the test doesn't predict an outcome. It waits until the system is quiet (nothing queued, nothing open), then checks properties that must hold *whatever* the timing: everything accepted finished; nothing recorded twice; the receiver never saw a request that isn't in the delivery log; every DELIVERED delivery really arrived. Duplicates are counted, not forbidden, because at-least-once delivery permits them.
+
+**Testing the tester.** A checker with a bug that always says PASS would make every scenario worthless, and you'd never notice. So one test runs a healthy workload, then breaks the database one way at a time (an accepted event that's missing, a workflow left open, a second completed attempt, a second 2xx, a status that disagrees, an unlogged request) and expects the matching invariant to fail. On top of that, breaking crash recovery in the engine itself, so expired leases were never reclaimed, made S-1 fail with exactly the dead worker's 30 tasks stuck.
+
+**Where the duplicates in S-1 come from.** The receiver waits a second before answering, so when worker-1 is killed, some of its requests have already reached the receiver. The receiver applies them and answers into a closed connection. The worker never recorded the result, so after the lease expires worker-2 sends them again, with the same `webhook-id`. Those are the duplicates the report counts, and a receiver that deduplicates on `webhook-id` sees each event once.
+
+**Making a scenario fast without changing what it tests.** Leases are 5 s and retries start at 200 ms in chaos runs, set through the same environment variables production would use. The mechanisms are the same, just with shorter clocks.

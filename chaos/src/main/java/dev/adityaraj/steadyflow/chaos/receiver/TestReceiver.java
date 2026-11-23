@@ -94,7 +94,9 @@ public final class TestReceiver implements AutoCloseable {
 
     public static void main(String[] args) {
         int port = Integer.parseInt(System.getenv().getOrDefault("RECEIVER_PORT", "9000"));
-        TestReceiver receiver = start(port, Clock.systemUTC(), Duration.ofMinutes(5), Duration.ofMinutes(2));
+        // How long HANG mode waits before answering. Chaos tests use about a second, to have requests in flight.
+        long hangMillis = Long.parseLong(System.getenv().getOrDefault("RECEIVER_HANG_MS", "120000"));
+        TestReceiver receiver = start(port, Clock.systemUTC(), Duration.ofMinutes(5), Duration.ofMillis(hangMillis));
         Runtime.getRuntime().addShutdownHook(new Thread(receiver::close));
         System.out.println("test receiver listening on port " + receiver.port());
     }

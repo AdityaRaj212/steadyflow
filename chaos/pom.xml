@@ -12,9 +12,10 @@
 
     <artifactId>chaos</artifactId>
     <name>chaos</name>
-    <description>Test receiver (M2); fault-injection tests and invariant checker follow in M5 (ADR 0019).</description>
+    <description>Test receiver (M2), and the chaos suite: fault-injection scenarios and the invariant checker (M5, ADR 0019).</description>
 
-    <!-- No runtime dependencies: the receiver uses only the JDK's built-in HTTP server and crypto. -->
+    <!-- No runtime dependencies: the receiver uses only the JDK's built-in HTTP server and crypto.
+         The test dependencies serve the chaos suite (ADR 0019). -->
     <dependencies>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
@@ -24,6 +25,24 @@
         <dependency>
             <groupId>org.assertj</groupId>
             <artifactId>assertj-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- PostgreSQL container, and Testcontainers core with its Docker client for injecting faults. -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- The invariant checker reads the database directly. -->
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Parses the API's and the test receiver's JSON. -->
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
@@ -43,4 +62,30 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- The chaos suite (*ChaosIT) takes minutes and needs Docker: ./mvnw -pl chaos verify -Pchaos -->
+        <profile>
+            <id>chaos</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <configuration>
+                            <includes>
+                                <include>**/*ChaosIT.java</include>
+                            </includes>
+                            <systemPropertyVariables>
+                                <!-- The images are built from this checkout with deploy/Dockerfile. -->
+                                <chaos.repoRoot>${project.basedir}/..</chaos.repoRoot>
+                                <chaos.reportDir>${project.build.directory}/chaos-reports</chaos.reportDir>
+                            </systemPropertyVariables>
+                        </configuration>
+                        <!-- Spring Boot's parent binds the integration-test and verify goals. -->
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>
