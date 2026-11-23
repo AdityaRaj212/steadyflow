@@ -44,6 +44,18 @@ public class TenantRepository {
                 .single();
     }
 
+    /** Sets the tenant's status; empty if there is no such tenant. Setting the status it already has is a no-op. */
+    public Optional<TenantRow> setStatus(UUID id, String status) {
+        return jdbc.sql("""
+                UPDATE webhook.tenant SET status = :status WHERE id = :id
+                RETURNING id, name, status, created_at
+                """)
+                .param("id", id)
+                .param("status", status)
+                .query(TenantRepository::row)
+                .optional();
+    }
+
     public List<TenantRow> list() {
         return jdbc.sql("SELECT id, name, status, created_at FROM webhook.tenant ORDER BY created_at, id")
                 .query(TenantRepository::row)

@@ -48,6 +48,11 @@ public final class ApiKeys {
         return new Generated(keyId, PREFIX + keyId + "_" + secretText, sha256(secretText));
     }
 
+    /** The non-secret start of a key, {@code sf_<key id>}, by which a tenant recognises it in a list. */
+    public static String publicPart(String keyId) {
+        return PREFIX + keyId;
+    }
+
     public static Optional<Presented> parse(String key) {
         if (key == null || !key.startsWith(PREFIX)) {
             return Optional.empty();

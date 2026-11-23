@@ -195,3 +195,19 @@ The limit only applies where the delivery would be held back. A delivery that ca
 **DNS is a network call, so it stays out of transactions.** The first draft checked the URL inside `@Transactional create()`. Spring opens the transaction (and holds a pooled connection) when the method is entered, so a slow DNS server would have held a database connection. Now the check runs first and only the writes run in a `TransactionTemplate`.
 
 **DNS rebinding, measured.** Our check resolves the host, then the HTTP client resolves it again. A hostile DNS server can answer "public" first and "127.0.0.1" second. I tested Spring Boot's `InetAddressFilter`, which ADR 0018 hoped would close this. With the JDK client it is a `ProxySelector` that does its own lookup before the request, so it has the same gap: with the JVM's DNS cache off, a fake resolver got a filtered request through to a local server. With the default 30-second cache both checks held, because the client reused the checked answer. The cache narrows the gap; an egress proxy closes it, because it checks the address it actually connects to.
+
+### API-key lifecycle and tenant suspension
+
+**Several keys per tenant is what makes rotation possible.** With one key, replacing it means a moment where clients hold a key that no longer works. With several: create a new key, move clients over, revoke the old one. A leaked key is stopped the same way, so revoking must always be allowed, even for the last key and the one making the request. A tenant that ends up with no working key (revoked them all, or let them expire) asks the operator, who can issue a new one.
+
+**401 versus 403, and the order of the checks.** The secret is checked first. Only a caller who holds the real secret learns anything more: a revoked or expired key gets 401 like a wrong one, and only a valid key of a suspended tenant gets 403. If a revoked key got 403, whoever found it in an old log would learn it was once real.
+
+**One clock for time comparisons.** "Expired" is decided by PostgreSQL's `now()` when authenticating, so creating a key with an expiry checks `expires_at > now()` in the same `INSERT`, not with the API server's clock. If two clocks are involved, a key can be accepted on create and already expired on first use.
+
+**Writing `last_used_at` without writing on every request.** A write per request would double the database work of a busy key. The design said "remember the last write in memory". Instead, the authentication query, which reads the key row anyway, also returns whether the timestamp is older than a minute, and only then runs an `UPDATE ... WHERE last_used_at <= now() - interval`. That repeated condition matters when two API instances both decide "due" at once: the second `UPDATE` matches no row. No map in memory, so nothing to bound or evict, and it works the same across instances. The cost is that `last_used_at` is only accurate to about a minute.
+
+**Best-effort side effects.** `last_used_at` is information for the tenant, not part of the access decision. If writing it fails, the request still goes ahead and a warning is logged. That is handling the exception, not swallowing it: the choice is deliberate and visible in the log.
+
+**Idempotent revocation.** `SET revoked_at = coalesce(revoked_at, now())` keeps the first revocation time, so a client that retries a `DELETE` after a timeout gets 204 again and changes nothing.
+
+**Suspension takes effect at once, because nothing is cached.** Authentication joins the key to its tenant on every request, so a `PATCH` to `SUSPENDED` applies to the very next request. The cost is one indexed lookup per request; caching keys would save it, but then revocation and suspension would lag by the cache lifetime.

@@ -33,6 +33,9 @@ steadyflow:
   # Set STEADYFLOW_OPERATOR_KEY_HASH. Unset means /admin/v1 rejects every request.
   operator:
     key-hash:
+  # Tenant API keys (ADR 0008). last_used_at is written at most once per interval per key, so it is that coarse.
+  api-keys:
+    last-used-interval: 1m
   ingest:
     max-payload-bytes: 262144    # 256 KB (requirements)
   # Outbound URL policy against SSRF (ADR 0018). Webhooks are never sent to loopback, private, link-local,

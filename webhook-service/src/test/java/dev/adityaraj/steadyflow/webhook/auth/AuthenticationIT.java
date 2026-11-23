@@ -40,7 +40,7 @@ class AuthenticationIT {
     void revokedAndExpiredKeysGet401() {
         String revoked = app.newTenant("auth-revoked");
         String expired = app.newTenant("auth-expired");
-        // Revocation and expiry APIs arrive in M4; the check itself is part of authentication now.
+        // Set directly, to test authentication alone; the revocation and expiry APIs are in ApiKeyLifecycleIT.
         app.jdbc.sql("UPDATE webhook.api_key SET revoked_at = now() WHERE key_id = :id")
                 .param("id", ApiKeys.parse(revoked).orElseThrow().keyId()).update();
         app.jdbc.sql("UPDATE webhook.api_key SET expires_at = now() - interval '1 second' WHERE key_id = :id")

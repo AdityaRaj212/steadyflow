@@ -1,12 +1,14 @@
 package dev.adityaraj.steadyflow.webhook.tenant;
 
+import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import dev.adityaraj.steadyflow.webhook.api.BadRequestException;
 import dev.adityaraj.steadyflow.webhook.api.ConflictException;
-import dev.adityaraj.steadyflow.webhook.auth.ApiKeyRepository;
-import dev.adityaraj.steadyflow.webhook.auth.ApiKeys;
+import dev.adityaraj.steadyflow.webhook.api.NotFoundException;
+import dev.adityaraj.steadyflow.webhook.auth.ApiKeyService;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.springframework.stereotype.Service;
@@ -26,11 +28,12 @@ public class TenantService {
 
     private static final Log log = LogFactory.getLog(TenantService.class);
     private static final int MAX_NAME_LENGTH = 200;
+    private static final Set<String> STATUSES = Set.of("ACTIVE", "SUSPENDED");
 
     private final TenantRepository tenants;
-    private final ApiKeyRepository keys;
+    private final ApiKeyService keys;
 
-    public TenantService(TenantRepository tenants, ApiKeyRepository keys) {
+    public TenantService(TenantRepository tenants, ApiKeyService keys) {
         this.tenants = tenants;
         this.keys = keys;
     }
@@ -47,13 +50,37 @@ public class TenantService {
         }
         TenantRepository.TenantRow tenant = tenants.insertIfNameFree(UUID.randomUUID(), stripped)
                 .orElseThrow(() -> new ConflictException("a tenant named '" + stripped + "' already exists"));
-        ApiKeys.Generated key = ApiKeys.generate();
-        keys.insert(UUID.randomUUID(), tenant.id(), key.keyId(), key.secretHash());
-        log.info("tenant created: tenant=" + tenant.id() + " keyId=" + key.keyId());
-        return new Created(tenant, key.fullKey());
+        ApiKeyService.Created key = keys.create(tenant.id(), null);
+        log.info("tenant created: tenant=" + tenant.id());
+        return new Created(tenant, key.apiKey());
     }
 
     public List<TenantRepository.TenantRow> list() {
         return tenants.list();
+    }
+
+    /**
+     * Suspends (SUSPENDED) or reactivates (ACTIVE) a tenant. Authentication reads the status on every request,
+     * so the change applies from the next request on: a suspended tenant's valid keys get 403.
+     */
+    public TenantRepository.TenantRow setStatus(UUID id, String status) {
+        if (status == null || !STATUSES.contains(status)) {
+            throw new BadRequestException("status is required: ACTIVE or SUSPENDED");
+        }
+        TenantRepository.TenantRow tenant = tenants.setStatus(id, status)
+                .orElseThrow(() -> new NotFoundException("tenant " + id));
+        log.info("tenant status set: tenant=" + id + " status=" + status);
+        return tenant;
+    }
+
+    /**
+     * Issues another key to a tenant, for one that has revoked or let expire all of its own. The tenant can't
+     * do it itself without a working key.
+     */
+    public ApiKeyService.Created issueKey(UUID tenantId, Instant expiresAt) {
+        if (!tenants.exists(tenantId)) {
+            throw new NotFoundException("tenant " + tenantId);
+        }
+        return keys.create(tenantId, expiresAt);
     }
 }

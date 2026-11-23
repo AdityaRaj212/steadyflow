@@ -1,14 +1,19 @@
 package dev.adityaraj.steadyflow.webhook.auth;
 
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 
+import org.apache.commons.logging.Log;
+import org.apache.commons.logging.LogFactory;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
 /**
  * Decides who a request is (ADR 0008). Kept apart from the servlet filter so the rules can be tested
  * without HTTP. Keys are looked up on every request and not cached, so a revocation takes effect at once.
+ * A successful key's {@code last_used_at} is written when it is due, at most once per configured interval.
  */
 @Service
 public class Authenticator {
@@ -28,13 +33,16 @@ public class Authenticator {
     }
 
     private static final String BEARER = "Bearer ";
+    private static final Log log = LogFactory.getLog(Authenticator.class);
 
     private final ApiKeyRepository keys;
     private final Optional<byte[]> operatorKeyHash;
+    private final Duration lastUsedInterval;
 
-    public Authenticator(ApiKeyRepository keys, OperatorProperties operator) {
+    public Authenticator(ApiKeyRepository keys, OperatorProperties operator, ApiKeyProperties settings) {
         this.keys = keys;
         this.operatorKeyHash = operator.hashBytes();
+        this.lastUsedInterval = settings.lastUsedInterval();
     }
 
     public boolean operatorConfigured() {
@@ -46,7 +54,8 @@ public class Authenticator {
         if (presented.isEmpty()) {
             return new Result.Unauthenticated();
         }
-        Optional<ApiKeyRepository.KeyForAuth> stored = keys.findForAuth(presented.get().keyId());
+        String keyId = presented.get().keyId();
+        Optional<ApiKeyRepository.KeyForAuth> stored = keys.findForAuth(keyId, lastUsedInterval);
         // The secret is checked before anything else, so a caller without the secret learns nothing
         // about the key's state or its tenant's.
         if (stored.isEmpty() || !ApiKeys.matches(presented.get().secret(), stored.get().secretHash())) {
@@ -59,7 +68,22 @@ public class Authenticator {
         if (!"ACTIVE".equals(key.tenantStatus())) {
             return new Result.Forbidden();
         }
+        if (key.lastUsedDue()) {
+            recordUse(keyId, key.tenantId());
+        }
         return new Result.Tenant(key.tenantId());
+    }
+
+    /**
+     * {@code last_used_at} is information for the tenant, not part of the access decision. If it can't be
+     * written, the request still goes ahead and the next one after the interval tries again.
+     */
+    private void recordUse(String keyId, UUID tenantId) {
+        try {
+            keys.touchLastUsed(keyId, lastUsedInterval);
+        } catch (DataAccessException e) {
+            log.warn("could not record API key use: tenant=" + tenantId + " keyId=" + keyId + ": " + e.getMessage());
+        }
     }
 
     public boolean authenticateOperator(String authorization) {

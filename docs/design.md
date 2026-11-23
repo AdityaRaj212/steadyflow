@@ -470,6 +470,7 @@ Operator API (F-22), under `/admin/v1` and authenticated with the operator key:
 | `POST /admin/v1/tenants` | Create a tenant and return its first API key |
 | `PATCH /admin/v1/tenants/{id}` | Suspend or reactivate, change the rate-limit override |
 | `GET /admin/v1/tenants` | List tenants |
+| `POST /admin/v1/tenants/{id}/api-keys` | Issue a key to a tenant left with no working key (added in Phase 3, see D6) |
 
 ### D6. Authentication and tenant provisioning (F-19, F-22)
 
@@ -478,6 +479,14 @@ Operator API (F-22), under `/admin/v1` and authenticated with the operator key:
 A plain fast hash is enough here because the secret is 32 random bytes from `SecureRandom`, not a human password. Slow password hashes like bcrypt exist to make guessing low-entropy passwords expensive, and there is nothing to guess here.
 
 A tenant can hold several keys, which is what makes rotation safe: create a new key, move clients to it, revoke the old one. `last_used_at` is updated at most once a minute per key (remembered in memory), so authentication doesn't add a database write to every request.
+
+> **Settled in Phase 3 (2026-11-23), building F-19 and F-22.**
+> - **`last_used_at` without memory.** The authentication query already reads the key's row, so it also returns whether `last_used_at` is older than the interval (`api-keys.last-used-interval`, default 1m), using the database clock. Only then does authentication run an `UPDATE` that repeats the same condition, so two API instances that both see "due" write once between them. This needs no per-instance map, which would need a size cap and would still let each instance write once a minute. The write is best-effort: if it fails, the request still goes ahead and the failure is logged.
+> - **Expiry is checked against the database clock on create too.** The `INSERT` only happens if `expires_at > now()`, the same clock authentication compares against, so a key can't be created already expired by the server's reckoning.
+> - **Any key can be revoked, including the last active one and the one making the request.** Refusing to revoke the last key would leave a tenant unable to stop a leaked key, and needs a lock against two concurrent revocations. Expiry can leave a tenant with no working key anyway, so the operator gets `POST /admin/v1/tenants/{id}/api-keys` to issue one.
+> - **Revoking twice keeps the first revocation time** (`coalesce(revoked_at, now())`), so a retried request changes nothing.
+> - **The `PATCH` changes only the status.** Rate-limit overrides got their own routes under `/admin/v1/tenants/{id}/rate-limits` when rate limiting was built.
+> - **Suspension blocks the API only.** Deliveries already accepted keep running until they are delivered or dead-lettered. Holding them back too would add a tenant check to every delivery attempt, and is left open (README, known limitations).
 
 **Operator key.** The operator key is supplied through configuration (an environment variable holding its SHA-256 hash, so the plaintext key isn't stored anywhere on the server) and is compared the same way. It only reaches `/admin/v1` routes, and tenant keys never do. This is how tenants are onboarded without a UI.
 
