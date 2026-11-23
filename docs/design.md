@@ -559,6 +559,8 @@ A delivery is a one-step workflow, `webhook.delivery`, with input `{delivery_id}
 
 During secret rotation we sign with both current secrets and send both signatures, space-separated, so receivers accept either. The exact format will be checked against the spec text before it goes into the ADR.
 
+> **Settled in Phase 3 (2026-11-23), ADR 0025.** `POST /v1/endpoints/{id}/secrets/rotate` makes a new current secret and caps every older active secret's expiry at `now() + grace`, never extending one. The grace defaults to, and may not exceed, `secrets.rotation-grace` (24h); `grace_seconds: 0` ends the older secrets at once, for a leaked secret. At most `secrets.max-active` (3) secrets may be active after a rotation, so a rotation retried after a lost response keeps the receiver's secret valid without the header growing without bound. The rotation runs in one transaction holding the endpoint's row lock, so concurrent rotations can't leave two current secrets.
+
 **How it protects.** HMAC proves the sender knows the secret and the body wasn't changed. Including the timestamp in what is signed means an attacker can't change the timestamp, so the receiver can reject anything older than 5 minutes. Including the ID means the receiver can drop repeats within that window. A replay sends a *new* timestamp and signature but the *same* ID, so a receiver that already processed the event still deduplicates it.
 
 **Options considered.**

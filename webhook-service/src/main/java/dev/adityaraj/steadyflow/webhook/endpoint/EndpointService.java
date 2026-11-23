@@ -2,12 +2,15 @@ package dev.adityaraj.steadyflow.webhook.endpoint;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
 import dev.adityaraj.steadyflow.webhook.api.BadRequestException;
+import dev.adityaraj.steadyflow.webhook.api.ConflictException;
 import dev.adityaraj.steadyflow.webhook.api.NotFoundException;
 import dev.adityaraj.steadyflow.webhook.delivery.SigningSecret;
 import dev.adityaraj.steadyflow.webhook.event.EventType;
@@ -30,6 +33,10 @@ public class EndpointService {
     public record Created(EndpointRepository.EndpointRow endpoint, SigningSecret secret) {
     }
 
+    /** A rotation's new secret, shown this once, and every active secret's metadata, newest first. */
+    public record Rotated(SigningSecret secret, List<EndpointRepository.SecretRow> active) {
+    }
+
     /** A partial update: null fields are left unchanged. */
     public record Patch(String url, List<String> eventTypes, Boolean enabled) {
     }
@@ -41,11 +48,14 @@ public class EndpointService {
     private final EndpointRepository endpoints;
     private final OutboundPolicy policy;
     private final TransactionTemplate transaction;
+    private final SecretRotationProperties rotation;
 
-    public EndpointService(EndpointRepository endpoints, OutboundPolicy policy, PlatformTransactionManager transactions) {
+    public EndpointService(EndpointRepository endpoints, OutboundPolicy policy, PlatformTransactionManager transactions,
+                           SecretRotationProperties rotation) {
         this.endpoints = endpoints;
         this.policy = policy;
         this.transaction = new TransactionTemplate(transactions);
+        this.rotation = rotation;
     }
 
     public Created create(UUID tenantId, String url, List<String> eventTypes) {
@@ -97,6 +107,47 @@ public class EndpointService {
             case OutboundPolicy.Verdict.Unresolvable unresolvable ->
                     throw new BadRequestException("url is not reachable: " + unresolvable.reason());
         }
+    }
+
+    /**
+     * ADR 0025: a new current secret; older ones stay valid for {@code graceSeconds} at most (default and
+     * maximum {@code steadyflow.secrets.rotation-grace}), and 0 ends them now, for a leaked secret.
+     * Everything happens in one transaction holding the endpoint's row lock, with no network call inside.
+     */
+    public Rotated rotateSecret(UUID tenantId, UUID id, Long graceSeconds) {
+        Duration grace = graceFor(graceSeconds);
+        Rotated rotated = transaction.execute(status -> {
+            if (!endpoints.lockForUpdate(tenantId, id)) {
+                throw new NotFoundException("endpoint");
+            }
+            endpoints.capActiveSecretExpiry(id, grace);
+            List<EndpointRepository.SecretRow> older = endpoints.activeSecrets(id);
+            if (older.size() + 1 > rotation.maxActive()) {
+                // Thrown inside the transaction, so the shortened expiries are rolled back with it.
+                Instant soonest = older.stream().map(EndpointRepository.SecretRow::expiresAt).min(Instant::compareTo)
+                        .orElseThrow();
+                throw new ConflictException("the endpoint already has " + older.size() + " active secrets and at most "
+                        + rotation.maxActive() + " are allowed; the oldest expires at " + soonest
+                        + ", or rotate with grace_seconds 0 to end the older secrets now");
+            }
+            SigningSecret secret = SigningSecret.generate();
+            endpoints.insertSecret(UUID.randomUUID(), id, secret.key());
+            return new Rotated(secret, endpoints.activeSecrets(id));
+        });
+        log.info("endpoint secret rotated: tenant=" + tenantId + " endpoint=" + id + " grace=" + grace.toSeconds()
+                + "s active=" + rotated.active().size());
+        return rotated;
+    }
+
+    private Duration graceFor(Long graceSeconds) {
+        if (graceSeconds == null) {
+            return rotation.rotationGrace();
+        }
+        long max = rotation.rotationGrace().toSeconds();
+        if (graceSeconds < 0 || graceSeconds > max) {
+            throw new BadRequestException("grace_seconds must be between 0 and " + max);
+        }
+        return Duration.ofSeconds(graceSeconds);
     }
 
     public void delete(UUID tenantId, UUID id) {

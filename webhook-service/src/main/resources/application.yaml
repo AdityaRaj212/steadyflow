@@ -36,6 +36,11 @@ steadyflow:
   # Tenant API keys (ADR 0008). last_used_at is written at most once per interval per key, so it is that coarse.
   api-keys:
     last-used-interval: 1m
+  # Signing-secret rotation (ADR 0025). After POST /v1/endpoints/{id}/secrets/rotate, older secrets stay valid
+  # for rotation-grace (a request may ask for less, 0 for a leaked secret), and every request is signed with each.
+  secrets:
+    rotation-grace: 24h
+    max-active: 3                # active secrets an endpoint may have after a rotation
   ingest:
     max-payload-bytes: 262144    # 256 KB (requirements)
   # Outbound URL policy against SSRF (ADR 0018). Webhooks are never sent to loopback, private, link-local,

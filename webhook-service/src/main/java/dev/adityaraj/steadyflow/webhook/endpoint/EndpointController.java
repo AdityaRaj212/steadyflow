@@ -44,6 +44,17 @@ class EndpointController {
                                    String secret) {
     }
 
+    /** The body is optional; without one the older secrets get the configured grace period (ADR 0025). */
+    record RotateSecretRequest(Long graceSeconds) {
+    }
+
+    record SecretResponse(UUID id, Instant createdAt, Instant expiresAt) {
+    }
+
+    /** {@code secret} is the new secret, shown this once; {@code secrets} lists every active one without its value. */
+    record RotatedSecretResponse(String secret, List<SecretResponse> secrets) {
+    }
+
     private final EndpointService endpoints;
 
     EndpointController(EndpointService endpoints) {
@@ -75,6 +86,14 @@ class EndpointController {
                             @RequestBody UpdateEndpointRequest request) {
         return EndpointResponse.of(endpoints.update(tenantId, id,
                 new EndpointService.Patch(request.url(), request.eventTypes(), request.enabled())));
+    }
+
+    @PostMapping("/{id}/secrets/rotate")
+    RotatedSecretResponse rotateSecret(@RequestAttribute(ApiKeyFilter.TENANT_ID) UUID tenantId, @PathVariable UUID id,
+                                       @RequestBody(required = false) RotateSecretRequest request) {
+        EndpointService.Rotated rotated = endpoints.rotateSecret(tenantId, id, request == null ? null : request.graceSeconds());
+        return new RotatedSecretResponse(rotated.secret().display(), rotated.active().stream()
+                .map(s -> new SecretResponse(s.id(), s.createdAt(), s.expiresAt())).toList());
     }
 
     @DeleteMapping("/{id}")

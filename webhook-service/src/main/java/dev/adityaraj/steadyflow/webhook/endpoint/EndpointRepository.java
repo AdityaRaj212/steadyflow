@@ -3,7 +3,9 @@ package dev.adityaraj.steadyflow.webhook.endpoint;
 import java.sql.Array;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -22,6 +24,10 @@ public class EndpointRepository {
 
     public record EndpointRow(UUID id, UUID tenantId, String url, List<String> eventTypes, boolean enabled,
                               Instant createdAt, Instant updatedAt) {
+    }
+
+    /** A signing secret's metadata, never its value. {@code expiresAt} is null for the current secret. */
+    public record SecretRow(UUID id, Instant createdAt, Instant expiresAt) {
     }
 
     private static final String COLUMNS = "id, tenant_id, url, event_types, enabled, created_at, updated_at";
@@ -52,6 +58,56 @@ public class EndpointRepository {
                 .param("endpointId", endpointId)
                 .param("secret", key)
                 .update();
+    }
+
+    /**
+     * Locks the tenant's endpoint row until the transaction ends, so two rotations of one endpoint run one
+     * after the other (ADR 0025). False if the tenant has no such endpoint.
+     */
+    public boolean lockForUpdate(UUID tenantId, UUID id) {
+        return jdbc.sql("""
+                SELECT id FROM webhook.endpoint
+                WHERE  id = :id AND tenant_id = :tenantId AND deleted_at IS NULL
+                FOR UPDATE
+                """)
+                .param("id", id)
+                .param("tenantId", tenantId)
+                .query(UUID.class)
+                .optional()
+                .isPresent();
+    }
+
+    /**
+     * ADR 0025: every active secret of the endpoint expires at {@code now() + grace} at the latest. An earlier
+     * expiry is kept, so a rotation never extends one; a grace of zero ends them all now.
+     */
+    public void capActiveSecretExpiry(UUID endpointId, Duration grace) {
+        jdbc.sql("""
+                UPDATE webhook.endpoint_secret
+                SET    expires_at = least(coalesce(expires_at, 'infinity'::timestamptz),
+                                          now() + make_interval(secs => :grace))
+                WHERE  endpoint_id = :endpointId AND (expires_at IS NULL OR expires_at > now())
+                """)
+                .param("endpointId", endpointId)
+                .param("grace", grace.toMillis() / 1000.0)
+                .update();
+    }
+
+    /** The endpoint's active secrets by the database clock, newest first. Metadata only. */
+    public List<SecretRow> activeSecrets(UUID endpointId) {
+        return jdbc.sql("""
+                SELECT id, created_at, expires_at FROM webhook.endpoint_secret
+                WHERE  endpoint_id = :endpointId AND (expires_at IS NULL OR expires_at > now())
+                ORDER BY created_at DESC, id
+                """)
+                .param("endpointId", endpointId)
+                .query((rs, rowNum) -> {
+                    OffsetDateTime expiresAt = rs.getObject("expires_at", OffsetDateTime.class);
+                    return new SecretRow(rs.getObject("id", UUID.class),
+                            rs.getObject("created_at", OffsetDateTime.class).toInstant(),
+                            expiresAt == null ? null : expiresAt.toInstant());
+                })
+                .list();
     }
 
     public Optional<EndpointRow> find(UUID tenantId, UUID id) {
@@ -108,8 +164,8 @@ public class EndpointRepository {
     }
 
     /**
-     * HMAC keys to sign with now, newest first: the current secret, plus during rotation (M4) the previous
-     * one until it expires. Used by the delivery step, which has no tenant context, so not tenant-scoped.
+     * HMAC keys to sign with now, newest first: the current secret, plus during rotation the previous ones
+     * until they expire (ADR 0025). Used by the delivery step, which has no tenant context, so not tenant-scoped.
      */
     public List<byte[]> currentSecretKeys(UUID endpointId) {
         return jdbc.sql("""

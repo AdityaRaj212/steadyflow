@@ -159,4 +159,9 @@ Fixed by the project owner. Changing one requires the owner's agreement and an A
 | 2026-11-12 | Q-12 answered. F-13-ii extended with a 1,000-tenant scenario. Phase 1 approved. |
 | 2026-11-13 | Test constraint changed from JUnit 5 to JUnit 6 (ADR 0002). |
 | 2026-11-14 | Phase 2 approved: ADRs 0002 to 0019 accepted. |
-| 2026-11-15 | ADR 0020 approved
+| 2026-11-15 | ADR 0020 approved |
+| 2026-11-18 | ADR 0021 accepted: tenant names are unique ignoring case and surrounding spaces; a taken name gets 409 and creates nothing. |
+| 2026-11-18 | ADR 0022 accepted: requeueing a dead-lettered step gives it a fresh `max-attempts` budget, and attempt numbers carry on, so earlier attempts stay in the history. |
+| 2026-11-20 | ADR 0023 accepted: when the step execution timeout interrupts a handler, the handler's own result is recorded if it returns within `engine.interrupt-grace`, so the delivery log and status follow the engine's decision. |
+| 2026-11-21 | ADR 0024 accepted: a delivery held back by an open circuit or a full bulkhead for `delivery.max-age` (default 24h, from creation or the last requeue) is dead-lettered, so it reaches a terminal state as INV-1 requires. |
+| 2026-11-23 | ADR 0025 accepted: signing-secret rotation. Q-5's "two active secrets during rotation" is extended to at most `secrets.max-active` (default 3), so a rotation retried after a lost response keeps the receiver's secret valid. |

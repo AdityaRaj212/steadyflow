@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) and M3 (engine reliability) are done. M4 (protection and security) is in progress: the circuit breaker, bulkhead, rate limits, outbound URL policy, API-key lifecycle and tenant suspension are built.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end) M3 (engine reliability) and M4 (protection and security) are done. Next is M5 (chaos suite and metrics).**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -21,7 +21,7 @@ What exists today:
   - endpoint CRUD with event-type subscriptions;
   - an outbound URL policy against server-side request forgery (ADR 0018): an endpoint's host is resolved, and any loopback, private, link-local, IPv6 unique-local, carrier-grade NAT, multicast or unspecified address is refused, both when the endpoint is saved (400) and again before each send (the delivery is dead-lettered without a request). Redirects are never followed. `outbound.allowlist` exempts address ranges or hostnames, for development and tests only;
   - `POST /v1/events` with idempotency keys, a 256 KB cap, and fan-out in the same transaction as the event;
-  - delivery signed with the [Standard Webhooks](https://www.standardwebhooks.com/) scheme;
+  - delivery signed with the [Standard Webhooks](https://www.standardwebhooks.com/) scheme, and signing-secret rotation: older secrets stay valid for a grace period (default 24h, or 0 for a leaked secret) and every request carries one signature per active secret (ADR 0025);
   - a delivery log of every attempt, and requeue of a dead-lettered delivery;
   - a circuit breaker per endpoint, shared by all workers through PostgreSQL. After `circuit.failure-threshold` consecutive timeouts, connection errors, 5xx or 429 responses it holds that endpoint's deliveries back without spending attempts, then lets exactly one worker probe it, opening for twice as long after each failed probe (ADR 0012);
   - a bulkhead that caps in-flight requests per endpoint per worker, so a hanging endpoint can't take every worker slot before its circuit opens;
@@ -29,20 +29,11 @@ What exists today:
   - a maximum age for held deliveries: one held back by an open circuit or a full bulkhead for `delivery.max-age` (default 24h, counted from creation or the last requeue) is dead-lettered instead of deferred again, so it can be seen and requeued (ADR 0024);
   - 503, never an acknowledgement, while PostgreSQL is unavailable.
 
-Not built yet:
-- The rest of M4: secret rotation.
+Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
 
-Everything else under "Planned scope" is also still to be built. This README is updated as features are built and measured.
+Security controls and their known limitations are listed under [Security](#security).
 
 **Known limitation (circuit breaker).** While an endpoint's circuit is open, each deferred delivery is claimed and deferred again about once per open period (at most `circuit.open-cap`), until it is delivered or reaches `delivery.max-age`. That is wasted claim work if one dead endpoint has a large backlog (ADR 0012, Consequences). A delivery dead-lettered for its age has no attempts in the delivery log, because no request was made; the reason is recorded on its engine step.
-
-**Known limitation (rate limits).** The failed-authentication throttle is kept in memory by each API instance, so with several instances an address gets up to that many times the burst. Its map forgets the least recently used address first, so an attacker cycling through many addresses can push others out of it. Each limited tenant request costs one extra database write, and the load tests have not yet measured what that costs a single very busy tenant (ADR 0017).
-
-**Known limitation (outbound URL policy, DNS rebinding).** The HTTP client looks the host up again when it connects, so a hostile DNS server can answer our check with a public address and the client with a private one. The JVM's DNS cache (30 seconds by default) usually gives both lookups the same answer, which narrows the gap without closing it. Spring Boot 4.1's `InetAddressFilter` was tested as a fix (ADR 0018) and has the same gap with the JDK client. A production deployment should send webhooks through a filtering egress proxy, or run workers on a network that can't reach internal services.
-
-**Known limitation (tenant suspension).** Suspension rejects the tenant's API requests, so it can't send new events, but deliveries already accepted keep running until they are delivered or dead-lettered. A tenant with no working key left can't create one itself; the operator issues it a new one.
-
-**Known limitation (ADR 0011).** Endpoint signing secrets are stored in plaintext in PostgreSQL, because computing an HMAC needs the original secret. Anyone with read access to the database can read them. They are never logged and never returned after the endpoint is created.
 
 ## Goal
 
@@ -147,6 +138,7 @@ Every route sends `Authorization: Bearer <key>`. JSON fields are snake_case.
 | `GET /admin/v1/tenants/{id}/rate-limits`, `PUT/DELETE /admin/v1/tenants/{id}/rate-limits/{limit}` | operator | A tenant's effective `ingest` and `management` limits, and setting (`{"rate": 0.5, "burst": 10}`, rate in requests per second) or removing its override |
 | `POST /v1/api-keys`, `GET /v1/api-keys`, `DELETE /v1/api-keys/{id}` | tenant | Create a key (optional body `{"expires_at": "2027-01-01T00:00:00Z"}`, which must be in the future; the full key is returned once), list keys with their status (`ACTIVE`, `REVOKED`, `EXPIRED`) and times but never a secret, and revoke one. Any key may be revoked, including the one in use and the last one |
 | `POST /v1/endpoints`, `GET /v1/endpoints`, `GET/PATCH/DELETE /v1/endpoints/{id}` | tenant | Endpoint CRUD. `event_types` lists the subscribed types, or `["*"]` for all. Creating an endpoint returns its `whsec_...` signing secret, once |
+| `POST /v1/endpoints/{id}/secrets/rotate` | tenant | A new signing secret, returned once. Older secrets stay valid for `grace_seconds` (optional body, default and maximum `secrets.rotation-grace`, 24h; 0 ends them now). Returns every active secret's id and expiry, never their values. 409 if the endpoint would have more than `secrets.max-active` (3) active secrets |
 | `POST /v1/events` | tenant | Ingest. Headers: `Idempotency-Key` (required) and `Event-Type` (such as `invoice.paid`). The body is any JSON document up to 256 KB, delivered byte for byte. Returns 202 with `event_id`. Repeating the same key and body returns the same event; the same key with a different body or type returns 409 |
 | `GET /v1/events/{id}`, `GET /v1/events/{id}/deliveries` | tenant | An event and its deliveries' statuses |
 | `GET /v1/deliveries?endpoint_id=&status=&from=&to=&limit=` | tenant | Search deliveries (`status`: `PENDING`, `RETRYING`, `DELIVERED`, `DEAD_LETTERED`) |
@@ -160,7 +152,7 @@ In the attempt log, `finished: false` means the outcome is unknown: the attempt 
 **What receivers get.** Each delivery is a `POST` with the tenant's exact bytes and three headers, following Standard Webhooks:
 - `webhook-id`: the event id, the same on every retry, so receivers can deduplicate.
 - `webhook-timestamp`: Unix seconds.
-- `webhook-signature`: `v1,<base64 HMAC-SHA256 of "id.timestamp.body">`, keyed with the base64-decoded part of the `whsec_` secret.
+- `webhook-signature`: `v1,<base64 HMAC-SHA256 of "id.timestamp.body">`, keyed with the base64-decoded part of the `whsec_` secret. During a rotation it holds one such entry per active secret, space-separated, newest first; accept the request if any of them verifies.
 
 Receivers should reject timestamps more than 5 minutes from their clock and compare signatures in constant time. Delivery is at-least-once. Any non-2xx response, timeout or connection error is retried with the same `webhook-id` until attempts run out, and redirects are never followed. After attempt n fails, the next one waits a random time between 0 and `base × 2^(n-1)`, capped at `cap` (the `steadyflow.engine.retry.*` settings).
 
@@ -179,6 +171,41 @@ export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
 
 Homebrew's `docker-compose` and `docker-buildx` plugins also need `"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]` in `~/.docker/config.json`.
 
+## Security
+
+Controls in place (M4 and earlier):
+
+| Control | What it does | ADR |
+|---|---|---|
+| Tenant API keys | `sf_<key id>_<secret>`, with a 32-byte random secret. Only its SHA-256 is stored, compared in constant time. Keys are looked up on every request, not cached, so revocation, expiry and suspension apply from the next request. A tenant may hold several keys, each with an optional expiry | 0008 |
+| Operator key | Only its SHA-256 is configured (`STEADYFLOW_OPERATOR_KEY_HASH`). It reaches only `/admin/v1`, and tenant keys never do. Unset, the operator API rejects everything | 0008 |
+| Tenant isolation | Every tenant query is scoped by the authenticated tenant id; another tenant's resource gets 404, so its existence isn't revealed | design 6.1 |
+| Status codes that reveal little | A wrong, revoked or expired key gets 401. Only a valid key of a suspended tenant gets 403, because the secret is checked first | 0008 |
+| Tenant suspension | The operator suspends or reactivates a tenant; a suspended tenant's API requests get 403 | 0008 |
+| Rate limits | Token buckets per tenant for ingest and for the rest of the API, in PostgreSQL. Failed authentication is throttled per client address before any key lookup. `X-Forwarded-For` is trusted only from a configured proxy | 0017 |
+| Outbound URL policy (SSRF) | Endpoint hosts are resolved and every address is checked against loopback, private, link-local, unique-local, carrier-grade NAT, multicast and unspecified ranges, on save and before each send. Redirects are never followed | 0018 |
+| Signed webhooks | Standard Webhooks HMAC-SHA256 over id, timestamp and body, so receivers can check origin and integrity and reject replays older than 5 minutes | 0010 |
+| Secret rotation | Overlapping secrets for a grace period, or an immediate cut-off for a leaked secret | 0025 |
+| Size and time limits | Event payloads are capped at 256 KB. Outbound calls have connect and request timeouts, and at most `http.max-response-bytes` (1 KB) of a response is read | 0015 |
+| Secrets kept out of logs | API keys, signing secrets and the operator key are never logged. The types that hold them print as redacted, and secrets are returned only once, when created | 0008, 0011 |
+| No secrets in the repository | Database password and operator key hash come from the environment; `deploy/.env` is ignored by git | |
+
+Known limitations:
+
+**Known limitation (ADR 0011).** Endpoint signing secrets are stored in plaintext in PostgreSQL, because computing an HMAC needs the original secret. Anyone with read access to the database can read them. They are never logged and never returned after the endpoint is created.
+
+**Known limitation (outbound URL policy, DNS rebinding).** The HTTP client looks the host up again when it connects, so a hostile DNS server can answer our check with a public address and the client with a private one. The JVM's DNS cache (30 seconds by default) usually gives both lookups the same answer, which narrows the gap without closing it. Spring Boot 4.1's `InetAddressFilter` was tested as a fix (ADR 0018) and has the same gap with the JDK client. A production deployment should send webhooks through a filtering egress proxy, or run workers on a network that can't reach internal services.
+
+**Known limitation (rate limits).** The failed-authentication throttle is kept in memory by each API instance, so with several instances an address gets up to that many times the burst. Its map forgets the least recently used address first, so an attacker cycling through many addresses can push others out of it. Each limited tenant request costs one extra database write, and the load tests have not yet measured what that costs a single very busy tenant (ADR 0017).
+
+**Known limitation (tenant suspension).** Suspension rejects the tenant's API requests, so it can't send new events, but deliveries already accepted keep running until they are delivered or dead-lettered. A tenant with no working key left can't create one itself; the operator issues it a new one.
+
+**Known limitation (operator key).** There is one operator key, shared by whoever operates the service. It has no expiry, and changing it means changing the configured hash and restarting. Operator actions are recorded only in the application log.
+
+**Known limitation (API keys and secrets).** The number of keys a tenant can create is not capped, only rate limited. `last_used_at` is accurate to about `api-keys.last-used-interval` (1 minute). If a rotation's response is lost, its new secret can't be read back; rotate again, and the receiver's older secret stays valid until its original deadline (ADR 0025). Expired secrets stay in the database; nothing deletes them yet.
+
+**Known limitation (transport).** The local stack serves plain HTTP on the host's loopback interface. TLS for the API is left to a reverse proxy in front of it, and webhooks are sent to whatever scheme the endpoint URL uses, `http` included.
+
 ## Roadmap
 
 - [x] Phase 0: Requirements ([docs/requirements.md](docs/requirements.md))
@@ -189,7 +216,8 @@ Homebrew's `docker-compose` and `docker-buildx` plugins also need `"cliPluginsEx
   - [x] M1: engine happy path
   - [x] M2: webhook path end to end
   - [x] M3: engine reliability
-  - [ ] M4 to M8: see [docs/plan.md](docs/plan.md)
+  - [x] M4: protection and security
+  - [ ] M5 to M8: see [docs/plan.md](docs/plan.md)
 
 ## Documentation
 

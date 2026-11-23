@@ -211,3 +211,15 @@ The limit only applies where the delivery would be held back. A delivery that ca
 **Idempotent revocation.** `SET revoked_at = coalesce(revoked_at, now())` keeps the first revocation time, so a client that retries a `DELETE` after a timeout gets 204 again and changes nothing.
 
 **Suspension takes effect at once, because nothing is cached.** Authentication joins the key to its tenant on every request, so a `PATCH` to `SUSPENDED` applies to the very next request. The cost is one indexed lookup per request; caching keys would save it, but then revocation and suspension would lag by the cache lifetime.
+
+### Signing-secret rotation
+
+**Why two signatures.** The receiver holds a secret, and we can't change both sides at the same instant. So for a while we sign every request with both the old and the new secret and put both in the header (`v1,<a> v1,<b>`). A receiver holding either one finds a signature that verifies, and the tenant can move the receiver to the new secret whenever suits them during the grace period. Signatures are computed at send time, so even a retry of an old delivery carries the current set.
+
+**A shown-once secret changes what "retry" means.** The new secret is returned once and never readable again. If the response is lost, the tenant must rotate again, and the secret their receiver actually holds is the *oldest* one. So the rule is "cap older secrets at now + grace, never extend": a retried rotation leaves that oldest secret on its original deadline. The simpler "keep exactly two" would have ended it on the spot and broken the receiver.
+
+**Bounding a cost the tenant controls.** Each active secret costs an HMAC and a header entry on every delivery, and rotation is cheap to call. So `max-active` (3) caps it, and a rotation over the cap gets 409 with the time the oldest secret expires. A grace of 0 is always allowed, because it ends all the older secrets: that is what you do after a leak.
+
+**The race the row lock prevents.** Two rotations at once, each in READ COMMITTED: each `UPDATE` of the older secrets uses a snapshot from when its statement started, so neither sees the other's newly inserted secret, and both new secrets end up with no expiry. `SELECT ... FOR UPDATE` on the endpoint row makes the second rotation wait for the first to commit; its later statements then see the first one's secret. The concurrency test runs 8 rotations at once. With the lock removed it failed in each of 4 runs.
+
+**Rolling back by throwing.** The limit is checked after the older secrets' expiries are shortened, inside the same `TransactionTemplate`. Throwing the 409 rolls the shortening back, so a refused rotation changes nothing, and the test checks exactly that.
