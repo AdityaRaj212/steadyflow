@@ -9,6 +9,7 @@ import dev.adityaraj.steadyflow.engine.DatabaseFailures;
 import dev.adityaraj.steadyflow.webhook.config.ConditionalOnRole;
 import dev.adityaraj.steadyflow.webhook.config.Role;
 import dev.adityaraj.steadyflow.webhook.ratelimit.FailedAuthThrottle;
+import dev.adityaraj.steadyflow.webhook.ratelimit.RateLimitMetrics;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -40,10 +41,12 @@ public class ApiKeyFilter extends OncePerRequestFilter {
 
     private final Authenticator authenticator;
     private final FailedAuthThrottle throttle;
+    private final RateLimitMetrics metrics;
 
-    public ApiKeyFilter(Authenticator authenticator, FailedAuthThrottle throttle) {
+    public ApiKeyFilter(Authenticator authenticator, FailedAuthThrottle throttle, RateLimitMetrics metrics) {
         this.authenticator = authenticator;
         this.throttle = throttle;
+        this.metrics = metrics;
         if (!authenticator.operatorConfigured()) {
             log.warn("steadyflow.operator.key-hash is not set: the operator API (/admin/v1) rejects every request");
         }
@@ -61,6 +64,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             OptionalLong retryAfter = throttle.retryAfterIfBlocked(address);
             if (retryAfter.isPresent()) {
                 response.setHeader(HttpHeaders.RETRY_AFTER, Long.toString(retryAfter.getAsLong()));
+                metrics.rejectedForFailedAuthentication();
                 reject(response, 429, "rate_limited", "too many failed authentication attempts from this address");
                 return;
             }

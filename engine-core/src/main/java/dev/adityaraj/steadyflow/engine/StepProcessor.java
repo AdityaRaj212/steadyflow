@@ -75,11 +75,12 @@ public class StepProcessor {
     private final TransactionTemplate transaction;
     private final EngineSettings settings;
     private final Backoff backoff;
+    private final EngineMetrics metrics;
     private final String workerId;
 
     public StepProcessor(WorkflowRegistry registry, WorkflowRepository workflows, StepRepository steps,
                          TaskRepository tasks, TransactionTemplate transaction, EngineSettings settings,
-                         Backoff backoff, String workerId) {
+                         Backoff backoff, EngineMetrics metrics, String workerId) {
         this.registry = registry;
         this.workflows = workflows;
         this.steps = steps;
@@ -87,6 +88,7 @@ public class StepProcessor {
         this.transaction = transaction;
         this.settings = settings;
         this.backoff = backoff;
+        this.metrics = metrics;
         this.workerId = workerId;
     }
 
@@ -100,6 +102,13 @@ public class StepProcessor {
      * was lost, the task was returned on shutdown, or the database stayed unavailable.
      */
     public Optional<Decision> process(Lease lease) {
+        Optional<Decision> decision = run(lease);
+        // Counted here, after the recording transaction committed, so a rolled-back result is never counted.
+        decision.ifPresent(metrics::recorded);
+        return decision;
+    }
+
+    private Optional<Decision> run(Lease lease) {
         ClaimedTask task = lease.task();
         if (task.kind() != TaskKind.EXECUTE) {
             throw new UnsupportedOperationException("task kind " + task.kind() + " is not supported until sagas are built");
@@ -109,6 +118,7 @@ public class StepProcessor {
             begin = transaction.execute(status -> beginAttempt(task));
         } catch (LeaseLostException e) {
             log.warn("lease lost before step ran: " + describe(task));
+            metrics.leaseLost(EngineMetrics.LeaseLostStage.START);
             return Optional.empty();
         } catch (RuntimeException e) {
             if (!DatabaseFailures.isTransient(e)) {
@@ -133,6 +143,7 @@ public class StepProcessor {
             }
             case Outcome.Stopped stopped -> {
                 log.warn("lease lost while the step ran, result discarded: " + describe(task));
+                metrics.leaseLost(EngineMetrics.LeaseLostStage.RUNNING);
                 return Optional.empty();
             }
         }
@@ -256,6 +267,7 @@ public class StepProcessor {
                 return Optional.of(transaction.execute(status -> record(task, run, finished)));
             } catch (LeaseLostException e) {
                 log.warn("lease lost, result discarded: " + describe(task) + " result=" + result.getClass().getSimpleName());
+                metrics.leaseLost(EngineMetrics.LeaseLostStage.RECORD);
                 return Optional.empty();
             } catch (RuntimeException e) {
                 if (!DatabaseFailures.isTransient(e)) {
@@ -343,6 +355,7 @@ public class StepProcessor {
                 log.info("task returned unfinished on shutdown: " + describe(task));
             } else {
                 log.warn("task not returned, lease already lost: " + describe(task));
+                metrics.leaseLost(EngineMetrics.LeaseLostStage.RETURN);
             }
         } catch (RuntimeException e) {
             log.warn("could not return task, it comes back when its lease expires: " + describe(task), e);

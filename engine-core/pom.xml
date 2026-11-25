@@ -20,6 +20,11 @@
             <groupId>org.springframework</groupId>
             <artifactId>spring-jdbc</artifactId>
         </dependency>
+        <!-- Metrics facade (ADR 0026); the version is managed by Spring Boot. engine-worker gets it from here. -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+        </dependency>
 
         <!-- Tests run the real migrations on a real PostgreSQL. -->
         <dependency>

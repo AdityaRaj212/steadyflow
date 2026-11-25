@@ -1,0 +1,15 @@
+Chaos scenario: S-5-persistent-failure
+  INV-1  PASS every accepted event's deliveries reach a terminal state: 370 accepted events, 580 deliveries (580 delivered, 0 dead-lettered); missing events 0, events with missing deliveries 0, open workflows 0, open deliveries 0, queued tasks 0
+  INV-2  PASS no step result recorded twice, no late write accepted: steps completed twice 0, completed steps without exactly one completed attempt 0, deliveries with two 2xx attempts 0, deliveries whose status disagrees with their workflow 0, results recorded after a newer claim started 0
+  INV-3  PASS every delivery attempt appears in the delivery log: 591 requests at the receiver; requests for no known delivery 0, deliveries with more requests than logged attempts 0, DELIVERED but never accepted by the receiver 0
+  INV-4  PASS duplicate deliveries are counted and reported: 11 duplicate applications at the receiver, 11 requests in total beyond the first per delivery
+  INV-5  PASS compensations run only for completed steps, in reverse: not applicable: the delivery workflow has no compensation
+  SIG    PASS every request the receiver got had a valid signature: 0 requests failed verification
+  note: healthy endpoints, time from accepted to first send: baseline p50 96 ms, p95 196 ms, max 200 ms over 80 deliveries; while one endpoint hung p50 53 ms, p95 225 ms, max 273 ms over 320 deliveries
+  note: 160 deliveries to the hanging endpoint while it hung, 11 requests sent to it
+  note: most requests one worker had open to the hanging endpoint at once: 2 (bulkhead 2, worker slots 8)
+  note: workers' logs: circuit opened 4 times, 1150 deferrals by the circuit, 1462 by the bulkhead
+  note: 370 events accepted, 0 not accepted
+  duplicates at the receiver: 11
+  settled in: 0.005 s
+  result: PASS

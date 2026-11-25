@@ -104,6 +104,7 @@ class ApplicationStartupIT {
         // SpringApplicationBuilder.properties(...) would set defaults, which application.yaml overrides.
         return new SpringApplicationBuilder(SteadyflowApplication.class).run(
                 "--server.port=0",
+                "--management.server.port=0",
                 "--steadyflow.roles=" + roles,
                 "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
                 "--spring.datasource.username=" + POSTGRES.getUsername(),
@@ -111,7 +112,8 @@ class ApplicationStartupIT {
     }
 
     private static HttpResponse<String> get(ConfigurableApplicationContext context, String path) throws Exception {
-        String port = context.getEnvironment().getRequiredProperty("local.server.port");
+        // Health is served on the management port (ADR 0026).
+        String port = context.getEnvironment().getRequiredProperty("local.management.port");
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                 .timeout(Duration.ofSeconds(5))
                 .GET()

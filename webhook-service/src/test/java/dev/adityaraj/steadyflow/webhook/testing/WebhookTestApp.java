@@ -43,6 +43,7 @@ public final class WebhookTestApp {
     public final JdbcClient jdbc;
     private final PostgreSQLContainer postgres;
     private final URI base;
+    private final URI managementBase;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final JsonMapper json = JsonMapper.builder().build();
     private boolean closed;
@@ -56,6 +57,8 @@ public final class WebhookTestApp {
         Map<String, String> args = new java.util.LinkedHashMap<>();
         for (String arg : List.of(
                 "--server.port=0",
+                // Health and metrics have a port of their own (ADR 0026); random here, so test apps can coexist.
+                "--management.server.port=0",
                 "--steadyflow.roles=api,worker",
                 "--spring.datasource.url=" + postgres.getJdbcUrl(),
                 "--spring.datasource.username=" + postgres.getUsername(),
@@ -90,6 +93,7 @@ public final class WebhookTestApp {
                 args.entrySet().stream().map(e -> e.getKey() + "=" + e.getValue()).toArray(String[]::new));
         jdbc = context.getBean(JdbcClient.class);
         base = URI.create("http://localhost:" + context.getEnvironment().getRequiredProperty("local.server.port"));
+        managementBase = URI.create("http://localhost:" + context.getEnvironment().getRequiredProperty("local.management.port"));
         Runtime.getRuntime().addShutdownHook(new Thread(this::close));
     }
 
@@ -145,12 +149,41 @@ public final class WebhookTestApp {
         return send("GET", path, apiKey, Map.of(), null);
     }
 
+    /** A GET on the management port, where health and metrics are served. */
+    public Reply management(String path) {
+        return exchange(managementBase, "GET", path, null, Map.of(), null);
+    }
+
+    /**
+     * One statistic of a meter, read through Actuator: COUNT for a counter or timer, MAX or TOTAL_TIME for a
+     * timer, VALUE for a gauge. {@code tags} are {@code key:value} pairs and select one series.
+     */
+    public double metric(String name, String statistic, String... tags) {
+        StringBuilder path = new StringBuilder("/actuator/metrics/").append(name);
+        for (int i = 0; i < tags.length; i++) {
+            path.append(i == 0 ? '?' : '&').append("tag=").append(tags[i]);
+        }
+        Reply reply = management(path.toString());
+        if (reply.status() != 200) {
+            throw new AssertionError("no meter " + path + ": " + reply.status() + " " + reply.body());
+        }
+        return reply.json().get("measurements").valueStream()
+                .filter(m -> statistic.equals(m.get("statistic").asString()))
+                .mapToDouble(m -> m.get("value").asDouble())
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("meter " + name + " has no " + statistic + ": " + reply.body()));
+    }
+
     public Reply send(String method, String path, String bearer, Map<String, String> headers, String body) {
         return sendBytes(method, path, bearer, headers, body == null ? null : body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     public Reply sendBytes(String method, String path, String bearer, Map<String, String> headers, byte[] body) {
-        HttpRequest.Builder request = HttpRequest.newBuilder(base.resolve(path)).timeout(Duration.ofSeconds(10))
+        return exchange(base, method, path, bearer, headers, body);
+    }
+
+    private Reply exchange(URI root, String method, String path, String bearer, Map<String, String> headers, byte[] body) {
+        HttpRequest.Builder request = HttpRequest.newBuilder(root.resolve(path)).timeout(Duration.ofSeconds(10))
                 .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
         if (bearer != null) {
             request.header("Authorization", "Bearer " + bearer);

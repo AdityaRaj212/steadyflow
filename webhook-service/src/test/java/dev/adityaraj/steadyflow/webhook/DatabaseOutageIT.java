@@ -36,6 +36,7 @@ class DatabaseOutageIT {
         postgres.start();
         context = new SpringApplicationBuilder(SteadyflowApplication.class).run(
                 "--server.port=0",
+                "--management.server.port=0",
                 "--steadyflow.roles=api",
                 "--spring.datasource.url=" + postgres.getJdbcUrl(),
                 "--spring.datasource.username=" + postgres.getUsername(),

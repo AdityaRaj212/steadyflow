@@ -85,9 +85,14 @@ steadyflow:
     poll-interval-max: 2s
     shutdown-grace: 20s          # on SIGTERM, how long in-flight steps may finish
     release-timeout: 5s          # then, how long to wait while unfinished tasks are returned to the queue
+    gauge-refresh: 15s           # how often the queue gauges (oldest due task, dead-lettered runs) are queried
 
+# Health and metrics are served on their own port (ADR 0026), so the API port serves only the API.
+# Don't expose the management port to the internet: it has no authentication. Override with MANAGEMENT_SERVER_PORT.
 management:
+  server:
+    port: 8081
   endpoints:
     web:
       exposure:
-        include: health
+        include: health,metrics

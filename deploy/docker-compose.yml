@@ -13,7 +13,8 @@ x-app: &app
     postgres:
       condition: service_healthy
   healthcheck:
-    test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health"]
+    # Health and metrics are on the management port, 8081 (ADR 0026).
+    test: ["CMD", "curl", "-fsS", "http://localhost:8081/actuator/health"]
     interval: 5s
     timeout: 3s
     retries: 5
@@ -56,6 +57,9 @@ services:
       STEADYFLOW_ROLES: api
     ports:
       - "127.0.0.1:8080:8080"
+      # Health and metrics, on the host's loopback only. The workers' are reachable inside the Compose
+      # network only: docker compose exec worker curl -s localhost:8081/actuator/metrics
+      - "127.0.0.1:8081:8081"
 
   worker:
     <<: *app

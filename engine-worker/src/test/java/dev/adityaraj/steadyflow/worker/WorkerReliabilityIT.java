@@ -261,12 +261,12 @@ class WorkerReliabilityIT {
     }
 
     private static Worker worker(String id, WorkflowRegistry registry, WorkerSettings settings) {
-        return new Worker(id, db.tasks, processor(registry, id, ENGINE), ENGINE, settings);
+        return new Worker(id, db.tasks, processor(registry, id, ENGINE), ENGINE, settings, EngineTestDatabase.metrics());
     }
 
     private static StepProcessor processor(WorkflowRegistry registry, String id, EngineSettings settings) {
         return new StepProcessor(registry, db.workflows, db.steps, db.tasks, db.transaction, settings,
-                new Backoff(new Random()), id);
+                new Backoff(new Random()), EngineTestDatabase.metrics(), id);
     }
 
     private static WorkflowEngine engine(WorkflowRegistry registry) {

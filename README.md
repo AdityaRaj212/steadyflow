@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability) and M4 (protection and security) are done. M5 (chaos suite and metrics) is in progress: the chaos harness, the invariant checker and scenarios S-1 (worker crash), S-2 (stalled worker), S-5 (persistent endpoint failure), S-6 (full restart), S-7 (database outage), S-8 (lost acknowledgement) and S-12 (all workers down) are built. Metrics and the repeated-run script are next.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security) and M5 (chaos suite and metrics) are done. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`. M6 (retention and load baseline) is next.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -28,7 +28,7 @@ What exists today:
   - rate limits (ADR 0017), as token buckets: per tenant on ingest and, separately, on the rest of the tenant API, kept in PostgreSQL so they hold across API instances; and per client address on failed authentication, in memory, checked before any key is looked up. Limited requests get 429 with `Retry-After`. The operator can override a tenant's limits;
   - a maximum age for held deliveries: one held back by an open circuit or a full bulkhead for `delivery.max-age` (default 24h, counted from creation or the last requeue) is dead-lettered instead of deferred again, so it can be seen and requeued (ADR 0024);
   - 503, never an acknowledgement, while PostgreSQL is unavailable.
-- **Chaos suite (M5, in progress).** JUnit tests that start PostgreSQL, the test receiver, an API container and worker containers built from this checkout, inject a fault through Docker, and then run an invariant checker against the database and the receiver's records. It prints PASS or FAIL for each invariant in requirements section 4, plus the number of duplicate deliveries, which at-least-once delivery permits. Built so far:
+- **Chaos suite (M5).** JUnit tests that start PostgreSQL, the test receiver, an API container and worker containers built from this checkout, inject a fault through Docker, and then run an invariant checker against the database and the receiver's records. It prints PASS or FAIL for each invariant in requirements section 4, plus the number of duplicate deliveries, which at-least-once delivery permits. Built so far:
   - the checker, with a test that breaks the database one way at a time and expects the matching invariant to fail;
   - S-1: a worker is killed with SIGKILL in the middle of deliveries, and the other worker takes its work over once the leases expire.
   - S-2: a worker is frozen with `docker pause` past its lease while holding deliveries. The other worker takes them over, and when the frozen worker wakes, none of its late results is recorded; it then goes on working normally.
@@ -37,6 +37,12 @@ What exists today:
   - S-7: PostgreSQL is stopped cleanly, and later killed with SIGKILL, for 10 s each while events keep arriving. The API answers 503 (or 202 for what it committed), the worker processes keep running without a restart, and every invariant holds once the database is back.
   - S-8: the receiver applies deliveries but answers after the sender's timeout, so the acknowledgement is lost. Each such delivery is sent again with the same `webhook-id`, and the receiver counts exactly one duplicate per timed-out attempt.
   - S-12: both workers are killed for a minute while the API keeps accepting events and scheduled retries come due. Nothing runs meanwhile; when the workers return, every queued task runs.
+  - `chaos/run-suite.sh`, which runs the whole suite several times in a row and writes each run's PASS/FAIL table and duplicate counts to `chaos/results/`.
+- **Metrics (M5, ADR 0026).** Micrometer meters, served by Actuator as JSON on the management port (8081), never on the API port:
+  - engine: tasks claimed, completed, retried, deferred and dead-lettered; claims that took over an expired lease (`lease_expired`); a worker finding its own lease gone (`lease_lost`, by stage); how overdue each task was when claimed (`timer.lateness`); and two gauges refreshed by query every 15 s, the oldest due task's age and the number of dead-lettered runs;
+  - webhook service: the duration of each outbound call, by outcome (`success`, `http_error`, `timeout`, `network_error`, `interrupted`); circuit transitions, by from and to state; and requests refused by each rate limit.
+
+  Results are counted only once their transaction has committed. There are no per-tenant or per-endpoint tags, so the number of series stays fixed; the logs carry those IDs.
 
 Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
 
@@ -120,7 +126,7 @@ cp .env.example .env        # .env is ignored by git
 # In .env: set a local-only POSTGRES_PASSWORD, and OPERATOR_KEY_HASH as .env.example explains.
 docker compose up --build -d
 docker compose ps           # all five containers should become "healthy"
-curl http://127.0.0.1:8080/actuator/health
+curl http://127.0.0.1:8081/actuator/health   # health and metrics are on the management port, 8081
 docker compose down         # add -v to also delete the database volume
 ```
 
@@ -135,6 +141,16 @@ Run the chaos suite (M5). It builds the application and test-receiver images wit
 
 ```sh
 ./mvnw -pl chaos verify -Pchaos
+```
+
+M5's acceptance is three green runs in a row. `chaos/run-suite.sh [runs]` (default 3) runs the suite that many times, each a clean build, and writes a summary with each run's PASS/FAIL table, duplicate counts, commit and machine to `chaos/results/<UTC time>/summary.md`, next to each run's reports and logs. It exits non-zero unless every run passed.
+
+Read a metric. The API container's management port is published on the host's loopback; the workers' is reachable only inside the Compose network:
+
+```sh
+curl -s http://127.0.0.1:8081/actuator/metrics                                   # every meter name
+curl -s 'http://127.0.0.1:8081/actuator/metrics/steadyflow.ratelimit.rejected?tag=limit:ingest'
+docker compose exec worker curl -s localhost:8081/actuator/metrics/steadyflow.queue.oldest_due_age
 ```
 
 Watch M3's reliability behaviour happen, with a live view of the database. In one terminal, run
@@ -232,7 +248,8 @@ Known limitations:
   - [x] M2: webhook path end to end
   - [x] M3: engine reliability
   - [x] M4: protection and security
-  - [ ] M5 to M8: see [docs/plan.md](docs/plan.md)
+  - [x] M5: chaos suite and metrics
+  - [ ] M6 to M8: see [docs/plan.md](docs/plan.md)
 
 ## Documentation
 

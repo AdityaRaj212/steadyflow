@@ -16,6 +16,7 @@ import dev.adityaraj.steadyflow.webhook.circuit.CircuitRepository;
 import dev.adityaraj.steadyflow.webhook.config.EngineProperties;
 import dev.adityaraj.steadyflow.webhook.endpoint.EndpointRepository;
 import dev.adityaraj.steadyflow.webhook.outbound.OutboundPolicy;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -51,9 +52,9 @@ public class DeliveryConfig {
     }
 
     @Bean
-    CircuitBreaker circuitBreaker(CircuitRepository circuits, CircuitProperties settings) {
+    CircuitBreaker circuitBreaker(CircuitRepository circuits, CircuitProperties settings, MeterRegistry registry) {
         // java.util.Random is thread-safe, and jitter only needs spread, not unpredictability.
-        return new CircuitBreaker(circuits, settings, new Random());
+        return new CircuitBreaker(circuits, settings, new Random(), registry);
     }
 
     @Bean
@@ -64,8 +65,9 @@ public class DeliveryConfig {
     @Bean
     DeliveryStep deliveryStep(DeliveryRepository deliveries, EndpointRepository endpoints, WebhookSender sender,
                               CircuitBreaker circuitBreaker, Bulkhead bulkhead, OutboundPolicy policy,
-                              DeliveryProperties settings, Clock clock) {
-        return new DeliveryStep(deliveries, endpoints, sender, circuitBreaker, bulkhead, policy, settings, clock);
+                              DeliveryProperties settings, Clock clock, MeterRegistry registry) {
+        return new DeliveryStep(deliveries, endpoints, sender, circuitBreaker, bulkhead, policy, settings, clock,
+                registry);
     }
 
     @Bean

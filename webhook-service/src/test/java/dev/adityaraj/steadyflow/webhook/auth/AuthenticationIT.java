@@ -71,7 +71,7 @@ class AuthenticationIT {
 
     @Test
     void healthNeedsNoKey() {
-        assertThat(app.get("/actuator/health", null).status()).isEqualTo(200);
+        assertThat(app.management("/actuator/health").status()).isEqualTo(200);
     }
 
     @Test

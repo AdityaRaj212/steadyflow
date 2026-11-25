@@ -47,6 +47,7 @@ class StepTimeoutIT {
         receiver = TestReceiver.start(0, Clock.systemUTC(), Duration.ofMinutes(5), Duration.ofSeconds(30));
         context = new SpringApplicationBuilder(SteadyflowApplication.class).run(
                 "--server.port=0",
+                "--management.server.port=0",
                 "--steadyflow.roles=api,worker",
                 "--spring.datasource.url=" + postgres.getJdbcUrl(),
                 "--spring.datasource.username=" + postgres.getUsername(),

@@ -41,6 +41,7 @@ class AuthThrottleWithoutProxyIT {
         assertThat(app.send("GET", "/v1/endpoints", "sf_nosuchkey_3", Map.of("X-Forwarded-For", "198.51.100.77"), null)
                 .status()).isEqualTo(429);
         assertThat(app.send("GET", "/v1/endpoints", key, Map.of(), null).status()).isEqualTo(429);
-        assertThat(app.get("/actuator/health", null).status()).as("only /v1 and /admin/v1 are throttled").isEqualTo(200);
+        assertThat(app.management("/actuator/health").status()).as("health stays reachable from a throttled address")
+                .isEqualTo(200);
     }
 }

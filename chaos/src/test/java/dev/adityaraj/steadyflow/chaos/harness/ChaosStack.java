@@ -46,6 +46,8 @@ public final class ChaosStack implements AutoCloseable {
     private static final String DB_PASSWORD = "chaos-" + UUID.randomUUID();
     private static final long MEMORY_BYTES = 768L * 1024 * 1024;
     private static final Duration APP_START = Duration.ofMinutes(2);
+    /** Health and metrics are served here, not on the API port (ADR 0026). */
+    private static final int MANAGEMENT_PORT = 8081;
 
     /**
      * Settings every app container gets. Short leases and retries keep a scenario to about a minute; they are
@@ -124,12 +126,12 @@ public final class ChaosStack implements AutoCloseable {
         return new GenericContainer<>(Images.APP)
                 .withNetwork(network).withNetworkAliases(name)
                 .withEnv(env)
-                .withExposedPorts(8080)
+                .withExposedPorts(8080, MANAGEMENT_PORT)
                 .withCreateContainerCmdModifier(cmd -> {
                     cmd.withHostName(name);
                     cmd.getHostConfig().withMemory(MEMORY_BYTES);
                 })
-                .waitingFor(Wait.forHttp("/actuator/health").forPort(8080).forStatusCode(200)
+                .waitingFor(Wait.forHttp("/actuator/health").forPort(MANAGEMENT_PORT).forStatusCode(200)
                         .withStartupTimeout(APP_START));
     }
 
@@ -255,7 +257,8 @@ public final class ChaosStack implements AutoCloseable {
         Instant deadline = Instant.now().plus(APP_START);
         while (true) {
             try {
-                URI health = URI.create("http://" + container.getHost() + ":" + hostPort(container, 8080) + "/actuator/health");
+                URI health = URI.create("http://" + container.getHost() + ":" + hostPort(container, MANAGEMENT_PORT)
+                        + "/actuator/health");
                 HttpResponse<Void> response = http.send(HttpRequest.newBuilder(health).timeout(Duration.ofSeconds(2)).build(),
                         HttpResponse.BodyHandlers.discarding());
                 if (response.statusCode() == 200) {

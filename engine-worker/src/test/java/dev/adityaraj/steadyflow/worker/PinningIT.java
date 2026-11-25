@@ -146,8 +146,8 @@ class PinningIT {
 
     private static Worker worker(String id, WorkflowRegistry registry) {
         StepProcessor processor = new StepProcessor(registry, db.workflows, db.steps, db.tasks, db.transaction, ENGINE,
-                new Backoff(new Random()), id);
-        return new Worker(id, db.tasks, processor, ENGINE, WORKER);
+                new Backoff(new Random()), EngineTestDatabase.metrics(), id);
+        return new Worker(id, db.tasks, processor, ENGINE, WORKER, EngineTestDatabase.metrics());
     }
 
     private static boolean isControl(RecordedEvent event) {

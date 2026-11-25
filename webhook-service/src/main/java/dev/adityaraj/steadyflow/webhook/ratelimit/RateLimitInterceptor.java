@@ -21,9 +21,11 @@ public class RateLimitInterceptor implements HandlerInterceptor {
     private static final Log log = LogFactory.getLog(RateLimitInterceptor.class);
 
     private final TenantRateLimiter limiter;
+    private final RateLimitMetrics metrics;
 
-    public RateLimitInterceptor(TenantRateLimiter limiter) {
+    public RateLimitInterceptor(TenantRateLimiter limiter, RateLimitMetrics metrics) {
         this.limiter = limiter;
+        this.metrics = metrics;
     }
 
     @Override
@@ -35,6 +37,7 @@ public class RateLimitInterceptor implements HandlerInterceptor {
         if (limiter.tryAcquire(tenantId, name) instanceof TenantRateLimiter.Decision.Limited limited) {
             log.info("request rate limited: tenant=" + tenantId + " limit=" + name.key()
                     + " retry_after=" + limited.retryAfterSeconds() + "s");
+            metrics.rejected(name);
             throw new RateLimitedException("tenant is over its " + name.key() + " rate limit", limited.retryAfterSeconds());
         }
         return true;

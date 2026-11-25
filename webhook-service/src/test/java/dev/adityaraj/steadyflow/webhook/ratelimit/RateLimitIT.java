@@ -80,6 +80,30 @@ class RateLimitIT {
     }
 
     @Test
+    void eachRefusalIsCountedUnderTheLimitThatRefusedIt() {
+        double ingest = rejected("ingest");
+        double management = rejected("management");
+        double authFailure = rejected(RateLimitMetrics.AUTH_FAILURE);
+        String key = app.newTenant("counted");
+        Map<String, String> client = Map.of("X-Forwarded-For", "203.0.113.50");
+
+        for (int i = 0; i < 4; i++) {
+            post(key, "c-" + i);
+        }
+        for (int i = 0; i < 6; i++) {
+            app.get("/v1/endpoints", key);
+        }
+        for (int i = 0; i < 5; i++) {
+            app.send("GET", "/v1/endpoints", "sf_nosuchkey_" + i, client, null);
+        }
+
+        assertThat(rejected("ingest")).as("burst 3, so the 4th was refused").isEqualTo(ingest + 1);
+        assertThat(rejected("management")).as("burst 5, so the 6th was refused").isEqualTo(management + 1);
+        assertThat(rejected(RateLimitMetrics.AUTH_FAILURE)).as("3 failures allowed, then 2 refused")
+                .isEqualTo(authFailure + 2);
+    }
+
+    @Test
     void anEmptyBucketRefillsWithElapsedDatabaseTime() {
         String key = app.newTenant("refill");
         for (int i = 0; i < 3; i++) {
@@ -213,6 +237,10 @@ class RateLimitIT {
         }
         assertThat(app.send("GET", "/v1/endpoints", "sf_nosuchkey_x", client, null).status())
                 .as("successes spent nothing").isEqualTo(401);
+    }
+
+    private static double rejected(String limit) {
+        return app.metric(RateLimitMetrics.REJECTED, "COUNT", "limit:" + limit);
     }
 
     private static WebhookTestApp.Reply post(String key, String idempotencyKey) {

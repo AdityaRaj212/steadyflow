@@ -13,6 +13,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import dev.adityaraj.steadyflow.engine.EngineMetrics;
 import dev.adityaraj.steadyflow.engine.Lease;
 import dev.adityaraj.steadyflow.engine.StepProcessor;
 import dev.adityaraj.steadyflow.engine.api.EngineSettings;
@@ -47,6 +48,7 @@ public class Worker {
     private final StepProcessor processor;
     private final EngineSettings engineSettings;
     private final WorkerSettings settings;
+    private final EngineMetrics metrics;
 
     private final Semaphore permits;
     private final Map<Long, Lease> inFlight = new ConcurrentHashMap<>();
@@ -56,12 +58,13 @@ public class Worker {
     private volatile ScheduledExecutorService heartbeats;
 
     public Worker(String workerId, TaskRepository tasks, StepProcessor processor, EngineSettings engineSettings,
-                  WorkerSettings settings) {
+                  WorkerSettings settings, EngineMetrics metrics) {
         this.workerId = workerId;
         this.tasks = tasks;
         this.processor = processor;
         this.engineSettings = engineSettings;
         this.settings = settings;
+        this.metrics = metrics;
         this.permits = new Semaphore(settings.maxInFlight());
     }
 
@@ -161,6 +164,7 @@ public class Worker {
             return 0;
         }
         for (ClaimedTask task : claimed) {
+            metrics.claimed(task);
             // Permits are released by the step itself, so acquire cannot block here for long:
             // we only ever claim as many as were free a moment ago.
             permits.acquireUninterruptibly();

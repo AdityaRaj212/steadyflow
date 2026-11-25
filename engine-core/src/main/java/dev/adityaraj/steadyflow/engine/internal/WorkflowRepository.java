@@ -103,6 +103,17 @@ public class WorkflowRepository {
                 .update() == 1;
     }
 
+    /**
+     * How many runs are in {@code status}. There is no index on status, so this scans the table; retention (M6)
+     * keeps the table bounded, and the load baseline will show whether that is enough.
+     */
+    public long countByStatus(WorkflowStatus status) {
+        return jdbc.sql("SELECT count(*) FROM engine.workflow_run WHERE status = :status")
+                .param("status", status.name())
+                .query(Long.class)
+                .single();
+    }
+
     public void setStatus(UUID id, WorkflowStatus status) {
         jdbc.sql("UPDATE engine.workflow_run SET status = :status, updated_at = now() WHERE id = :id")
                 .param("status", status.name())

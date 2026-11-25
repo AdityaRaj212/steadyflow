@@ -112,7 +112,7 @@ class WorkerIT {
 
     private static Worker worker(WorkflowRegistry registry, String id, Set<String> workersSeen) {
         return new Worker(id, db.tasks, new ObservingProcessor(db, registry, id, workersSeen),
-                EngineTestDatabase.SETTINGS, WORKER_SETTINGS);
+                EngineTestDatabase.SETTINGS, WORKER_SETTINGS, EngineTestDatabase.metrics());
     }
 
     /** Records which worker processed something, then delegates to the real processor. */
@@ -122,7 +122,7 @@ class WorkerIT {
 
         ObservingProcessor(EngineTestDatabase db, WorkflowRegistry registry, String id, Set<String> seen) {
             super(registry, db.workflows, db.steps, db.tasks, db.transaction, EngineTestDatabase.SETTINGS,
-                    new Backoff(new Random()), id);
+                    new Backoff(new Random()), EngineTestDatabase.metrics(), id);
             this.id = id;
             this.seen = seen;
         }

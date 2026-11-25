@@ -15,9 +15,11 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 public class RateLimitConfig implements WebMvcConfigurer {
 
     private final TenantRateLimiter limiter;
+    private final RateLimitMetrics metrics;
 
-    public RateLimitConfig(TenantRateLimiter limiter) {
+    public RateLimitConfig(TenantRateLimiter limiter, RateLimitMetrics metrics) {
         this.limiter = limiter;
+        this.metrics = metrics;
     }
 
     @Bean
@@ -27,6 +29,6 @@ public class RateLimitConfig implements WebMvcConfigurer {
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(new RateLimitInterceptor(limiter)).addPathPatterns("/v1/**");
+        registry.addInterceptor(new RateLimitInterceptor(limiter, metrics)).addPathPatterns("/v1/**");
     }
 }

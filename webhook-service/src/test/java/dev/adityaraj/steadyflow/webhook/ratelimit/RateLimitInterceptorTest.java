@@ -9,6 +9,7 @@ import java.util.UUID;
 
 import dev.adityaraj.steadyflow.webhook.api.RateLimitedException;
 import dev.adityaraj.steadyflow.webhook.auth.ApiKeyFilter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -32,7 +33,8 @@ class RateLimitInterceptorTest {
     }
 
     private final FakeLimiter limiter = new FakeLimiter();
-    private final RateLimitInterceptor interceptor = new RateLimitInterceptor(limiter);
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final RateLimitInterceptor interceptor = new RateLimitInterceptor(limiter, new RateLimitMetrics(registry));
 
     @Test
     void postingAnEventSpendsTheIngestLimit() throws Exception {
@@ -70,6 +72,15 @@ class RateLimitInterceptorTest {
                     assertThat(e.retryAfterSeconds()).isEqualTo(7);
                     assertThat(e.getMessage()).contains("ingest");
                 });
+        assertThat(registry.get(RateLimitMetrics.REJECTED).tag("limit", "ingest").counter().count()).isEqualTo(1);
+        assertThat(registry.get(RateLimitMetrics.REJECTED).tag("limit", "management").counter().count()).isZero();
+    }
+
+    @Test
+    void anAllowedRequestIsNotCounted() throws Exception {
+        interceptor.preHandle(tenantRequest("POST", "/v1/events"), new MockHttpServletResponse(), null);
+
+        assertThat(registry.get(RateLimitMetrics.REJECTED).counters()).allSatisfy(c -> assertThat(c.count()).isZero());
     }
 
     private static MockHttpServletRequest tenantRequest(String method, String path) {

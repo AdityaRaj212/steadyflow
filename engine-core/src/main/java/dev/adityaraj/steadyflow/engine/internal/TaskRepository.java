@@ -59,6 +59,10 @@ public class TaskRepository {
      * <p>{@code FOR UPDATE SKIP LOCKED} makes concurrent claimers skip each other's rows instead of
      * waiting or double-claiming. The lease is {@code run_at} moved into the future; the fencing token
      * {@code lease_token} is incremented; and the claim counts as an attempt.
+     *
+     * <p>RETURNING reads {@code due.*} for the row as it was before this update: how long it had been due, and
+     * whether it still had an owner. Every write that gives a task back clears {@code lease_owner}, so an owner
+     * still set means that owner's lease ran out (metrics, ADR 0026).
      */
     public List<ClaimedTask> claim(String workerId, int limit, Duration lease) {
         if (limit <= 0) {
@@ -70,7 +74,7 @@ public class TaskRepository {
                        lease_owner = :workerId,
                        run_at      = now() + make_interval(secs => :leaseSeconds),
                        attempt     = t.attempt + 1
-                FROM  (SELECT id
+                FROM  (SELECT id, run_at, lease_owner
                        FROM   engine.task
                        WHERE  run_at <= now()
                        ORDER  BY run_at
@@ -78,7 +82,9 @@ public class TaskRepository {
                        FOR UPDATE SKIP LOCKED) due
                 WHERE  t.id = due.id
                 RETURNING t.id, t.workflow_id, t.step_index, t.kind, t.partition_key, t.attempt, t.lease_token,
-                          t.requeued_at_attempt
+                          t.requeued_at_attempt,
+                          extract(epoch FROM now() - due.run_at) AS overdue_seconds,
+                          due.lease_owner IS NOT NULL AS took_over_lease
                 """)
                 .param("workerId", workerId)
                 .param("leaseSeconds", seconds(lease))
@@ -91,8 +97,23 @@ public class TaskRepository {
                         rs.getString("partition_key"),
                         rs.getInt("attempt"),
                         rs.getLong("lease_token"),
-                        rs.getInt("requeued_at_attempt")))
+                        rs.getInt("requeued_at_attempt"),
+                        Duration.ofNanos(Math.round(rs.getDouble("overdue_seconds") * 1_000_000_000)),
+                        rs.getBoolean("took_over_lease")))
                 .list();
+    }
+
+    /**
+     * How long the most overdue unclaimed task has been due, or zero if none is. A leased task's
+     * {@code run_at} is its lease expiry, in the future, so tasks in flight don't count until their lease runs out.
+     */
+    public Duration oldestDueAge() {
+        double seconds = jdbc.sql("""
+                SELECT coalesce(extract(epoch FROM now() - min(run_at)), 0) FROM engine.task WHERE run_at <= now()
+                """)
+                .query(Double.class)
+                .single();
+        return Duration.ofNanos(Math.round(seconds * 1_000_000_000));
     }
 
     /**

@@ -23,6 +23,7 @@ RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin stea
 WORKDIR /app
 COPY --from=build /src/webhook-service/target/webhook-service-*.jar app.jar
 USER steadyflow
-EXPOSE 8080
+# 8080: the API. 8081: health and metrics (ADR 0026), unauthenticated, so never publish it to the internet.
+EXPOSE 8080 8081
 # Exec form makes java PID 1, so it receives SIGTERM directly and can shut down gracefully.
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "/app/app.jar"]

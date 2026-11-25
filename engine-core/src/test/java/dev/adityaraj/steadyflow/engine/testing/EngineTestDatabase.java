@@ -7,6 +7,7 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import com.zaxxer.hikari.HikariPoolMXBean;
 import dev.adityaraj.steadyflow.engine.Backoff;
+import dev.adityaraj.steadyflow.engine.EngineMetrics;
 import dev.adityaraj.steadyflow.engine.EngineSchema;
 import dev.adityaraj.steadyflow.engine.StepProcessor;
 import dev.adityaraj.steadyflow.engine.WorkflowEngine;
@@ -16,6 +17,7 @@ import dev.adityaraj.steadyflow.engine.api.WorkflowRegistry;
 import dev.adityaraj.steadyflow.engine.internal.StepRepository;
 import dev.adityaraj.steadyflow.engine.internal.TaskRepository;
 import dev.adityaraj.steadyflow.engine.internal.WorkflowRepository;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.flywaydb.core.Flyway;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -77,8 +79,18 @@ public final class EngineTestDatabase implements AutoCloseable {
     }
 
     public StepProcessor processor(WorkflowRegistry registry, String workerId, EngineSettings settings) {
+        return processor(registry, workerId, settings, metrics());
+    }
+
+    public StepProcessor processor(WorkflowRegistry registry, String workerId, EngineSettings settings,
+                                   EngineMetrics metrics) {
         return new StepProcessor(registry, workflows, steps, tasks, transaction, settings, new Backoff(new Random()),
-                workerId);
+                metrics, workerId);
+    }
+
+    /** Meters in a registry of their own, for a test that doesn't look at them. */
+    public static EngineMetrics metrics() {
+        return new EngineMetrics(new SimpleMeterRegistry());
     }
 
     /** Live pool statistics, for tests that need to know whether threads waited for a connection. */

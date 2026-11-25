@@ -2,8 +2,11 @@ package dev.adityaraj.steadyflow.webhook.delivery;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.http.HttpTimeoutException;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +21,8 @@ import dev.adityaraj.steadyflow.webhook.circuit.Bulkhead;
 import dev.adityaraj.steadyflow.webhook.circuit.CircuitBreaker;
 import dev.adityaraj.steadyflow.webhook.endpoint.EndpointRepository;
 import dev.adityaraj.steadyflow.webhook.outbound.OutboundPolicy;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 
@@ -37,8 +42,31 @@ import org.apache.commons.logging.LogFactory;
  *       circuit can disagree with what the engine recorded.</li>
  * </ol>
  * Any non-2xx response or network error is retried until attempts run out (ADR 0005).
+ *
+ * <p>{@code steadyflow.delivery.duration} times every HTTP call, tagged with its {@link Outcome} (ADR 0026). It
+ * counts calls made, so a call whose result the engine later discards, because the lease was lost, still counts.
  */
 public class DeliveryStep implements StepHandler {
+
+    public static final String DURATION = "steadyflow.delivery.duration";
+
+    /** The {@code outcome} tag of {@link #DURATION}. */
+    public enum Outcome {
+        /** A 2xx response. */
+        SUCCESS,
+        /** Any other response. */
+        HTTP_ERROR,
+        /** No response within the connect or request timeout. */
+        TIMEOUT,
+        /** No response: the connection was refused, reset or broken. */
+        NETWORK_ERROR,
+        /** The engine interrupted the call: step timeout, lost lease or shutdown. */
+        INTERRUPTED;
+
+        String tag() {
+            return name().toLowerCase();
+        }
+    }
 
     private static final Log log = LogFactory.getLog(DeliveryStep.class);
 
@@ -50,10 +78,11 @@ public class DeliveryStep implements StepHandler {
     private final OutboundPolicy policy;
     private final DeliveryProperties settings;
     private final Clock clock;
+    private final Map<Outcome, Timer> durations = new EnumMap<>(Outcome.class);
 
     public DeliveryStep(DeliveryRepository deliveries, EndpointRepository endpoints, WebhookSender sender,
                         CircuitBreaker circuit, Bulkhead bulkhead, OutboundPolicy policy, DeliveryProperties settings,
-                        Clock clock) {
+                        Clock clock, MeterRegistry registry) {
         this.deliveries = deliveries;
         this.endpoints = endpoints;
         this.sender = sender;
@@ -62,6 +91,10 @@ public class DeliveryStep implements StepHandler {
         this.policy = policy;
         this.settings = settings;
         this.clock = clock;
+        for (Outcome outcome : Outcome.values()) {
+            durations.put(outcome, Timer.builder(DURATION).tag("outcome", outcome.tag())
+                    .description("Outbound webhook calls by outcome; one per request sent").register(registry));
+        }
     }
 
     @Override
@@ -141,6 +174,7 @@ public class DeliveryStep implements StepHandler {
         try {
             WebhookSender.Response response = sender.post(URI.create(target.url()), headers, target.payload());
             int ms = elapsedMs(started);
+            timed(response.isSuccess() ? Outcome.SUCCESS : Outcome.HTTP_ERROR, started);
             CompletionHook hook = finish(target, context, call, attemptId, ms, response.status(), null, response.snippet());
             if (response.isSuccess()) {
                 log.info("delivery attempt succeeded: status=" + response.status() + " ms=" + ms + " " + ids(target, context));
@@ -151,6 +185,7 @@ public class DeliveryStep implements StepHandler {
         } catch (IOException e) {
             // Connect failures, timeouts (HttpTimeoutException is an IOException) and broken connections.
             int ms = elapsedMs(started);
+            timed(e instanceof HttpTimeoutException ? Outcome.TIMEOUT : Outcome.NETWORK_ERROR, started);
             String error = e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage());
             log.warn("delivery attempt failed: error=" + error + " ms=" + ms + " " + ids(target, context));
             return StepResult.retry(error).withHook(finish(target, context, call, attemptId, ms, null, error, null));
@@ -160,6 +195,7 @@ public class DeliveryStep implements StepHandler {
             // finishes the attempt row and sets the status, so the delivery log matches the engine.
             Thread.currentThread().interrupt();
             int ms = elapsedMs(started);
+            timed(Outcome.INTERRUPTED, started);
             String error = "step execution timeout";
             return StepResult.retry(error).withHook(finish(target, context, call, attemptId, ms, null, error, null));
         }
@@ -199,6 +235,10 @@ public class DeliveryStep implements StepHandler {
     private static String ids(DeliveryRepository.Target target, StepContext context) {
         return "tenant=" + target.tenantId() + " event=" + target.eventId() + " endpoint=" + target.endpointId()
                 + " delivery=" + target.deliveryId() + " workflow=" + context.workflowId() + " attempt=" + context.attempt();
+    }
+
+    private void timed(Outcome outcome, long startedNanos) {
+        durations.get(outcome).record(Duration.ofNanos(System.nanoTime() - startedNanos));
     }
 
     private static int elapsedMs(long startedNanos) {
