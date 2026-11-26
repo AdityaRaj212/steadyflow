@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security) and M5 (chaos suite and metrics) are done. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`. M6 (retention and load baseline) is next.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security) and M5 (chaos suite and metrics) are done. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`. M6 (retention and load baseline) is in progress: retention is built; the k6 baseline is next.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -42,7 +42,13 @@ What exists today:
   - engine: tasks claimed, completed, retried, deferred and dead-lettered; claims that took over an expired lease (`lease_expired`); a worker finding its own lease gone (`lease_lost`, by stage); how overdue each task was when claimed (`timer.lateness`); and two gauges refreshed by query every 15 s, the oldest due task's age and the number of dead-lettered runs;
   - webhook service: the duration of each outbound call, by outcome (`success`, `http_error`, `timeout`, `network_error`, `interrupted`); circuit transitions, by from and to state; and requests refused by each rate limit.
 
-  Results are counted only once their transaction has committed. There are no per-tenant or per-endpoint tags, so the number of series stays fixed; the logs carry those IDs.
+  Results are counted only once their transaction has committed. There are no per-tenant or per-endpoint tags, so the number of series stays fixed; the logs carry those IDs. Retention adds `steadyflow.retention.deleted`, rows deleted by table.
+- **Retention (M6, ADR 0016 and ADR 0027).** Each worker starts one clean-up run per `retention.interval` (default 1h). The period is the idempotency key, so one run happens per period however many workers there are. It is an ordinary engine workflow, with leases, retries and crash recovery. It deletes:
+  - completed runs, and events whose deliveries were all delivered, after `retention.completed` (default 7d);
+  - dead-lettered work after `retention.dead-lettered` (default 30d), so there is time to requeue it;
+  - signing secrets that expired more than `retention.completed` ago.
+
+  It never deletes running work or anything inside its window. Each step execution deletes one batch of `retention.batch-size` rows (default 1000) in one short transaction, then defers itself while there is more. A delivery being requeued while the clean-up looks at it is kept.
 
 Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
 
@@ -170,11 +176,11 @@ Every route sends `Authorization: Bearer <key>`. JSON fields are snake_case.
 | `POST /v1/api-keys`, `GET /v1/api-keys`, `DELETE /v1/api-keys/{id}` | tenant | Create a key (optional body `{"expires_at": "2027-01-01T00:00:00Z"}`, which must be in the future; the full key is returned once), list keys with their status (`ACTIVE`, `REVOKED`, `EXPIRED`) and times but never a secret, and revoke one. Any key may be revoked, including the one in use and the last one |
 | `POST /v1/endpoints`, `GET /v1/endpoints`, `GET/PATCH/DELETE /v1/endpoints/{id}` | tenant | Endpoint CRUD. `event_types` lists the subscribed types, or `["*"]` for all. Creating an endpoint returns its `whsec_...` signing secret, once |
 | `POST /v1/endpoints/{id}/secrets/rotate` | tenant | A new signing secret, returned once. Older secrets stay valid for `grace_seconds` (optional body, default and maximum `secrets.rotation-grace`, 24h; 0 ends them now). Returns every active secret's id and expiry, never their values. 409 if the endpoint would have more than `secrets.max-active` (3) active secrets |
-| `POST /v1/events` | tenant | Ingest. Headers: `Idempotency-Key` (required) and `Event-Type` (such as `invoice.paid`). The body is any JSON document up to 256 KB, delivered byte for byte. Returns 202 with `event_id`. Repeating the same key and body returns the same event; the same key with a different body or type returns 409 |
+| `POST /v1/events` | tenant | Ingest. Headers: `Idempotency-Key` (required) and `Event-Type` (such as `invoice.paid`). The body is any JSON document up to 256 KB, delivered byte for byte. Returns 202 with `event_id`. Repeating the same key and body returns the same event; the same key with a different body or type returns 409. A key is remembered only while its event is kept: once retention deletes the event, the same key creates a new event |
 | `GET /v1/events/{id}`, `GET /v1/events/{id}/deliveries` | tenant | An event and its deliveries' statuses |
 | `GET /v1/deliveries?endpoint_id=&status=&from=&to=&limit=` | tenant | Search deliveries (`status`: `PENDING`, `RETRYING`, `DELIVERED`, `DEAD_LETTERED`) |
 | `GET /v1/deliveries/{id}`, `GET /v1/deliveries/{id}/attempts` | tenant | One delivery and its attempt log: HTTP status or error, duration, and the start of the response body |
-| `POST /v1/deliveries/{id}/requeue` | tenant | Requeue a `DEAD_LETTERED` delivery. Returns 202 with the delivery back in `PENDING`, and 409 for any other status. It gets `max-attempts` new attempts, and attempt numbers carry on (ADR 0022) |
+| `POST /v1/deliveries/{id}/requeue` | tenant | Requeue a `DEAD_LETTERED` delivery. Returns 202 with the delivery back in `PENDING`, and 409 for any other status, or if retention is removing it. It gets `max-attempts` new attempts, and attempt numbers carry on (ADR 0022) |
 
 Another tenant's resources return 404. A missing, unknown, wrong, revoked or expired key gets 401, and a suspended tenant gets 403. A tenant over its limit gets 429 with `Retry-After` in seconds: `POST /v1/events` spends the `ingest` limit, every other `/v1` route the `management` limit. A client address with too many recent failed authentications gets 429 on every `/v1` and `/admin/v1` route until it cools down. Behind a reverse proxy, set `server.forward-headers-strategy=native` and `server.tomcat.remoteip.internal-proxies` to the proxy's address, so the client address comes from `X-Forwarded-For`; by default the header is ignored, so it can't be spoofed. While PostgreSQL is unreachable, every route that needs it, authentication included, returns 503 and acknowledges nothing. Ingest is idempotent, so retrying with the same `Idempotency-Key` is safe.
 
@@ -233,7 +239,7 @@ Known limitations:
 
 **Known limitation (operator key).** There is one operator key, shared by whoever operates the service. It has no expiry, and changing it means changing the configured hash and restarting. Operator actions are recorded only in the application log.
 
-**Known limitation (API keys and secrets).** The number of keys a tenant can create is not capped, only rate limited. `last_used_at` is accurate to about `api-keys.last-used-interval` (1 minute). If a rotation's response is lost, its new secret can't be read back; rotate again, and the receiver's older secret stays valid until its original deadline (ADR 0025). Expired secrets stay in the database; nothing deletes them yet.
+**Known limitation (API keys and secrets).** The number of keys a tenant can create is not capped, only rate limited. `last_used_at` is accurate to about `api-keys.last-used-interval` (1 minute). If a rotation's response is lost, its new secret can't be read back; rotate again, and the receiver's older secret stays valid until its original deadline (ADR 0025). Expired secrets are deleted by retention once they have been expired for `retention.completed`.
 
 **Known limitation (transport).** The local stack serves plain HTTP on the host's loopback interface. TLS for the API is left to a reverse proxy in front of it, and webhooks are sent to whatever scheme the endpoint URL uses, `http` included.
 

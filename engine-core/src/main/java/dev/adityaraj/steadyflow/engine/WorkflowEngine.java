@@ -1,5 +1,7 @@
 package dev.adityaraj.steadyflow.engine;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -74,6 +76,20 @@ public class WorkflowEngine {
             log.info("workflow started: type=" + workflowType + " workflow=" + id + " partition=" + partitionKey);
             return new StartResult(id, true);
         });
+    }
+
+    /**
+     * Starts {@code workflowType} at most once per period (ADR 0016): the idempotency key is the period's start by
+     * the database clock, so however many processes call this during one period, one run is created. Periods are
+     * counted from the Unix epoch, so every process agrees on the boundaries without talking to the others.
+     */
+    public StartResult startOncePerPeriod(String workflowType, Duration period, String partitionKey) {
+        if (period.compareTo(Duration.ofSeconds(1)) < 0) {
+            throw new IllegalArgumentException("period must be at least 1 s, was " + period);
+        }
+        Instant periodStart = workflows.periodStart(period);
+        return start(workflowType, "period:" + periodStart, partitionKey,
+                "{\"period_start\":\"" + periodStart + "\"}");
     }
 
     /**

@@ -101,13 +101,16 @@ public class DeliveryRepository {
                 .update();
     }
 
-    /** Back to PENDING after a requeue, with a fresh max-age from now (ADR 0024). */
-    void markRequeued(UUID deliveryId) {
-        jdbc.sql("""
+    /**
+     * Back to PENDING after a requeue, with a fresh max-age from now (ADR 0024). Returns false if the delivery
+     * no longer exists: retention removed it meanwhile.
+     */
+    boolean markRequeued(UUID deliveryId) {
+        return jdbc.sql("""
                 UPDATE webhook.delivery SET status = 'PENDING', requeued_at = now(), updated_at = now() WHERE id = :id
                 """)
                 .param("id", deliveryId)
-                .update();
+                .update() == 1;
     }
 
     /** Runs on its own (autocommit) before the HTTP call, so a crash mid-call still leaves a trace (S-8). */

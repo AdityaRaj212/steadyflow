@@ -33,6 +33,7 @@ public final class EngineMetrics {
     public static final String LATENESS = "steadyflow.timer.lateness";
     public static final String OLDEST_DUE_AGE = "steadyflow.queue.oldest_due_age";
     public static final String DLQ_SIZE = "steadyflow.dlq.size";
+    public static final String RETENTION_DELETED = "steadyflow.retention.deleted";
 
     /** Where a worker found out that its lease was gone: the {@code stage} tag of {@link #LEASE_LOST}. */
     public enum LeaseLostStage {
@@ -50,6 +51,7 @@ public final class EngineMetrics {
         }
     }
 
+    private final MeterRegistry registry;
     private final Counter claimed;
     private final Counter leaseExpired;
     private final Timer lateness;
@@ -60,6 +62,7 @@ public final class EngineMetrics {
     private volatile double deadLettered = Double.NaN;
 
     public EngineMetrics(MeterRegistry registry) {
+        this.registry = registry;
         claimed = Counter.builder(CLAIMED).description("Tasks claimed by this worker").register(registry);
         leaseExpired = Counter.builder(LEASE_EXPIRED)
                 .description("Claims that took over a task whose earlier lease expired: crash and stall recoveries")
@@ -104,6 +107,15 @@ public final class EngineMetrics {
 
     public void leaseLost(LeaseLostStage stage) {
         leaseLost.get(stage).increment();
+    }
+
+    /**
+     * Rows a retention batch deleted from {@code table} (tag {@code table}), counted after the batch committed.
+     * Each module's retention passes its own table names; the set is small and fixed.
+     */
+    public void retentionDeleted(String table, long rows) {
+        Counter.builder(RETENTION_DELETED).tag("table", table)
+                .description("Rows deleted by retention, by table").register(registry).increment(rows);
     }
 
     /** New values for the queue gauges, from one refresh. */

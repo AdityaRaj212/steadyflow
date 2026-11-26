@@ -1,5 +1,7 @@
 package dev.adityaraj.steadyflow.engine.internal;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.Optional;
 import java.util.UUID;
@@ -44,6 +46,18 @@ public class WorkflowRepository {
                 .param("status", WorkflowStatus.RUNNING.name())
                 .update();
         return rows == 1;
+    }
+
+    /**
+     * The start of the current period of length {@code period}, by the database clock: periods are counted
+     * from the Unix epoch, so every process computes the same boundaries.
+     */
+    public Instant periodStart(Duration period) {
+        return jdbc.sql("SELECT to_timestamp(floor(extract(epoch FROM now()) / :seconds) * :seconds)")
+                .param("seconds", period.toNanos() / 1_000_000_000.0)
+                .query(OffsetDateTime.class)
+                .single()
+                .toInstant();
     }
 
     public UUID findId(String workflowType, String idempotencyKey) {

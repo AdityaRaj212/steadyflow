@@ -78,6 +78,14 @@ steadyflow:
   # last requeue, is dead-lettered instead of deferred again (ADR 0024). Keep it well above circuit.open-cap.
   delivery:
     max-age: 24h
+  # Retention (F-23, ADR 0016, ADR 0027): workers start one clean-up run per interval, which deletes finished
+  # history older than its window, in batches. The same windows apply to the engine's and the webhook tables.
+  # Once an event is deleted, its idempotency key can be used again and it can no longer be replayed.
+  retention:
+    interval: 1h
+    completed: 7d                # completed runs and delivered events, counted from when they finished
+    dead-lettered: 30d           # dead-lettered work, kept longer so it can be looked at and requeued
+    batch-size: 1000             # rows of the main table per batch, each batch one short transaction
   # Worker role only.
   worker:
     max-in-flight: 64

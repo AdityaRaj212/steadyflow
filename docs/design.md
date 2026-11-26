@@ -736,6 +736,15 @@ Each module cleans its own tables. The engine deletes terminal workflows, steps 
 - OS cron or the `pg_cron` extension: outside the application and not in the stock image.
 - Time-partitioned tables, dropping whole old partitions: much cheaper deletes at large scale, but partition management and composite keys add complexity. This is the next step if measured delete cost becomes a problem.
 
+> **Built in Phase 3 (2026-11-26), M6 slice 1 ([ADR 0027](adr/0027-retention-one-batch-per-step-run-with-shared-windows.md)).** Differences from the text above:
+>
+> - **Periods and ticks.** Periods are buckets of `retention.interval` counted from the Unix epoch by the database clock, not `date_trunc('hour')`, so any interval works. Each worker ticks every `min(interval, 1 minute)` with a JDK scheduler, like its heartbeat and gauge threads; the engine libraries don't use Spring Boot.
+> - **One batch per step execution.** Each step execution deletes one batch and returns `Defer(now)` while batches come back full. The engine's claim loop is the batch loop, so no step comes near its timeout and heartbeats aren't needed.
+> - **Shared windows.** The engine (`engine.retention`) and the webhook service (`webhook.retention`) each have their own workflow, with the same `retention.*` windows, because requeueing a delivery needs its engine run.
+> - **Locking against requeue.** The webhook clean-up locks candidate events, then their deliveries, and re-checks the deliveries before deleting, so a delivery requeued meanwhile is kept. Requeue answers 409 if retention removed the delivery or its run first.
+> - **Expired signing secrets** are deleted too (ADR 0025's follow-up).
+> - **Indexes.** `engine.workflow_run (status, updated_at)` and `webhook.event (created_at)` keep each batch from scanning its table.
+
 ## 7. More flows
 
 ### Crash recovery (S-1)
@@ -858,7 +867,7 @@ Metrics are recorded with Micrometer and exposed through Spring Boot Actuator. P
 
 Gauges that need a query (oldest due age, DLQ size) are refreshed by one periodic query rather than computed on each scrape. Logs record each state transition with workflow, step, tenant and delivery IDs, and never secrets or signing keys.
 
-> **Built in Phase 3 (2026-11-24), M5 slice 4 ([ADR 0026](adr/0026-metrics-with-micrometer-on-a-separate-management-port.md)).** Every meter in the table exists except `steadyflow.retention.deleted`, which comes with retention in M6. What changed from the proposal:
+> **Built in Phase 3 (2026-11-24), M5 slice 4 ([ADR 0026](adr/0026-metrics-with-micrometer-on-a-separate-management-port.md)).** Every meter in the table exists except `steadyflow.retention.deleted`, which comes with retention in M6 (built 2026-11-26, tagged with the table). What changed from the proposal:
 >
 > - **Two meters where the table has `lease_lost`.** `steadyflow.tasks.lease_expired` is counted by the worker whose claim takes over a task whose earlier lease ran out, which is a crash or stall recovery. `steadyflow.tasks.lease_lost` (tag `stage`: `start`, `running`, `record`, `return`) is counted by the worker that finds its own lease gone. A stale write rejected by the fence is `stage=record`.
 > - **Lateness covers every claim.** `steadyflow.timer.lateness` is how long a task had been due when it was claimed, by the database clock. The claim statement returns it from the row's `run_at` before the update. Every task is a timer (D4), so this covers new tasks, retries, deferrals and expired leases. Delayed steps (F-11) will add one more kind.
