@@ -909,6 +909,16 @@ The detailed per-milestone test plan comes in Phase 2 (`docs/plan.md`). The laye
 - **Chaos tests**: section 8.
 - **Load tests**: k6 baseline (F-13-i) first, advanced scenarios (F-13-ii) later, run as described in requirements Q-11. The advanced scenarios include a run with about 1,000 mostly idle tenants, which measures whether the claim path slows down as the number of tenants grows.
 
+> **Built in Phase 3 (2026-11-27), M6 slice 2: the baseline.** `loadtest/run.sh` starts its own copy of the Compose stack, as the Compose project `steadyflow-load`, for each run. Each run has a fresh database and generated credentials. The script then:
+> 1. runs k6 at a constant arrival rate;
+> 2. waits for every delivery to finish;
+> 3. measures delivery latency in SQL from PostgreSQL's own timestamps, so no two clocks are compared;
+> 4. records the machine, the configuration and the commit.
+>
+> The fixed resource budget of Q-11 is the Docker VM (4 CPUs, 7.7 GiB), which every container shares; containers have no limits of their own. The three runs and what they show are in the README under "Measured results".
+>
+> Run 2 is kept, not rerun. For about 12 s the database served no client, and the run missed the ingest target. Dropping it would have reported only the good runs. Making the runs, I also found the test receiver was the hidden bottleneck: its `CopyOnWriteArrayList` copied the whole record list on every request, which is quadratic over a run. It now uses a `ConcurrentLinkedQueue`.
+
 ## 12. Technology choices and proposed dependencies
 
 ### D12. Database access and migrations

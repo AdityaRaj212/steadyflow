@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security) and M5 (chaos suite and metrics) are done. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`. M6 (retention and load baseline) is in progress: retention is built; the k6 baseline is next.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security) and M5 (chaos suite and metrics) are done. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`. M6 (retention and load baseline) is built and in review: the k6 baseline ran three times, and the numbers are under [Measured results](#measured-results).**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -49,6 +49,7 @@ What exists today:
   - signing secrets that expired more than `retention.completed` ago.
 
   It never deletes running work or anything inside its window. Each step execution deletes one batch of `retention.batch-size` rows (default 1000) in one short transaction, then defers itself while there is more. A delivery being requeued while the clean-up looks at it is kept.
+- **Load baseline (M6).** `loadtest/run.sh` runs the k6 baseline (`loadtest/baseline.js`) against its own throwaway copy of the Compose stack, measures delivery latency from database timestamps (`loadtest/results.sql`), and writes each run, with the median and spread, to `loadtest/results/`. `loadtest/watch.sh` shows a live view during a run. Results are under [Measured results](#measured-results).
 
 Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
 
@@ -208,6 +209,62 @@ export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
 
 Homebrew's `docker-compose` and `docker-buildx` plugins also need `"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]` in `~/.docker/config.json`.
 
+## Measured results
+
+Only numbers produced by scripts in this repository are reported here, and each describes one machine.
+
+### Load baseline (F-13-i)
+
+`loadtest/run.sh 3`, run on 2026-11-27. The script's own summary is in `loadtest/results/20261127T172649Z/summary.md`, next to each run's raw numbers.
+
+- **Machine:** the development laptop, Apple M4 (10 cores, 16 GB). Docker runs in a colima VM with 4 CPUs and 7.7 GiB, shared by every container; containers have no limits of their own. k6 2.4.0 runs on the host and reaches the API through colima's port forwarding.
+- **Stack:** `deploy/docker-compose.yml` with `application.yaml`'s defaults: PostgreSQL 18.7, 1 API and 2 worker containers, and the test receiver. Each run starts from an empty database.
+- **Load:** 30 s of warm-up (not reported), then 200 events/s for 10 minutes, round robin over 10 tenants. Each event goes to 2 endpoints, so that's 400 deliveries/s, with payloads of about 1 KB.
+- **Code:** commit 3e54a9d (retention), plus this slice's changes, not yet committed: the test-receiver fix and the Compose variables.
+
+| Metric | Median | Spread over 3 runs | Target |
+|---|---|---|---|
+| Events accepted per second | 200 | 196.2 to 200 | 200, sustained |
+| `POST /v1/events` p50 | 1.5 ms | 1.5 to 1.5 ms | |
+| `POST /v1/events` p95 | 4.8 ms | 4.7 to 5.6 ms | |
+| `POST /v1/events` p99 | 14.0 ms | 12.1 to 725.9 ms | under 100 ms |
+| Accepted to first delivery attempt, p50 | 49.4 ms | 46.6 to 51.2 ms | |
+| Accepted to first delivery attempt, p95 | 99.6 ms | 98.5 to 103.0 ms | under 1 s |
+| Accepted to first delivery attempt, p99 | 109.8 ms | 109.6 to 349.0 ms | |
+| Accepted to delivered, p95 | 105.9 ms | 105.1 to 107.6 ms | |
+| First attempts per second | 400 | 392.4 to 400 | |
+
+Ingest latency is k6's response time for `POST /v1/events`, as seen from the host. Delivery latency comes from database timestamps: event accepted, first attempt started (written just before the HTTP call), delivery recorded. So only one clock is involved.
+
+**Across all three runs,** every accepted event was delivered to both endpoints: 240,002, 235,444 and 239,994 deliveries. None was dead-lettered and none needed a second attempt. When k6 stopped, nothing was left to deliver.
+
+**What the runs show:**
+
+- **Runs 1 and 3 met every target.** Run 3 dropped 4 iterations, meaning k6 skipped 4 of its scheduled requests. It recorded no errors anywhere, and k6 reports only the number, so their cause isn't known.
+- **Run 2 stalled for about 12 seconds.** From 17:47:38 to about 17:47:50 UTC, the workers' and the API's throughput fell to almost nothing. All three processes then reported that no database connection came within the pool's 5 s timeout. As a result:
+  - 186 requests were answered 503, not 202, so nothing was acknowledged without being stored;
+  - k6 dropped 2,093 iterations once all 300 of its virtual users were waiting;
+  - its p99 rose to 725.9 ms.
+
+  PostgreSQL logged no error and didn't restart. Checkpoints ran in every run, with syncs of 0.1 s or less, so they don't explain it. The stall began in the same second that macOS logged the display turning back on after nearly 5 minutes off. That is a coincidence in time, not a proven cause.
+- **Delivery latency comes from polling, not from a lack of capacity.** This is an inference, not a measurement: the poll interval wasn't varied to test it. After a claim finds no work, a worker sleeps `worker.poll-interval-min` (100 ms) before claiming again. A wait of up to 100 ms fits a p50 of about 50 ms and a p95 of about 100 ms. It also fits the queue samples: the most due tasks ever seen was 38 to 40, which is about 100 ms of arrivals at 400 per second.
+- **Not measured:**
+  - the highest rate the stack can sustain, since only 200 events/s was run;
+  - a slow endpoint or a noisy tenant (F-13-ii, M7);
+  - any other machine.
+
+The targets in the requirements are unchanged (see its change log).
+
+**Running it.** Run `loadtest/run.sh [runs]` from the repository. It needs Docker with Compose, k6, jq, curl, openssl and shasum. It starts the Compose project `steadyflow-load`, on ports 18080, 18081 and 19000, with a generated database password and operator key. It never reads `deploy/.env` or touches your own stack, and it removes its stack and volume afterwards. `RATE`, `DURATION`, `WARMUP` and `TENANTS` change the load.
+
+To watch a run from a second terminal, use `loadtest/watch.sh`. Every 2 s it shows, from the database:
+- the rate of accepted events and started attempts;
+- the queue;
+- the latency of events accepted 10 to 15 s ago;
+- each container's CPU and memory.
+
+It adds a little database load; the runs above were made without it.
+
 ## Security
 
 Controls in place (M4 and earlier):
@@ -261,7 +318,7 @@ Known limitations:
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0023 accepted)
+- [Architecture decision records](docs/adr/) (0002 to 0027 accepted)
 - [Build plan](docs/plan.md)
 - [Learning notes](docs/learning-notes.md)
 

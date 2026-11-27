@@ -311,3 +311,23 @@ The limit only applies where the delivery would be held back. A delivery that ca
 **Two modules, one window.** The delivery row points at an engine run without a foreign key, and requeue needs both. With separate windows, the engine might delete a run whose delivery is still kept and requeueable. One set of windows, plus the fact that the delivery and its run are made terminal in the same transaction, makes them eligible at the same instant. The leftover gap, between the two clean-up runs, is handled by requeue answering 409.
 
 **What retention changes for users.** An idempotency key is forgotten with its event. After that, the same key creates a new event. That's not a bug but a documented trade-off: remembering keys for ever means keeping something for ever.
+
+### The load baseline: measuring without fooling myself
+
+**Open model, not closed.** A closed load test has N users, each sending a request and waiting for the answer before sending the next. When the server slows down, those users send less, and the slowdown hides itself. That's "coordinated omission": the test politely stops asking while the server struggles. k6's `constant-arrival-rate` executor is an open model. It starts 200 iterations a second whatever the response times, so a slow server shows up as latency. Past the virtual-user (VU) limit it shows up as *dropped iterations*, which k6 counts. That's how run 2's stall became visible: 2,093 dropped, not a quietly lower request rate.
+
+**How many VUs?** Little's law: requests in flight = arrival rate × time each takes. At 200/s and 5 ms that's 1 in flight; at 1.5 s it's 300. So `maxVUs = 1.5 × rate` lets requests take up to 1.5 s before k6 starts dropping. The VU count isn't the load; the arrival rate is.
+
+**Warm-up is excluded, and said so.** The JVMs compile their hot paths in the first seconds. 30 s at the full rate runs first, with its own event type (`load.warmup`), so the SQL can leave those events out and k6's thresholds apply to the measured scenario only. Leaving the warm-up out is fine as long as the README says it was left out.
+
+**One clock.** Delivery latency is `delivery_attempt.started_at − event.created_at`, both written by PostgreSQL's `now()`. If I'd timed it with k6's clock against the receiver's, I'd be measuring clock skew between the host and a container as well. Same idea as the leases (INV-6): when the database is the source of truth, let it be the clock too.
+
+**Median and spread, and keep the bad run.** Three runs, reported as the median and the lowest-to-highest spread. The median is robust: run 2's p99 of 726 ms doesn't move it (14 ms). The spread is honest: it shows that 726 ms happened. Rerunning until I got three clean runs would have been choosing my results. So run 2 stays, with what the logs show: about 12 s in which every client lost the database, 503s rather than false 202s, PostgreSQL logging nothing, starting in the same second the Mac's display woke up. That's a correlation. I wrote it down as one and didn't call it the cause.
+
+**A 503 under stress is the system working.** The 186 failed requests in run 2 weren't lost events. The API couldn't get a connection within 5 s, so it answered 503 and stored nothing, and the client knows to retry. Every 202 that was given ended up delivered. Fast failure plus at-least-once is what makes that safe.
+
+**The latency floor was mine, not the hardware's.** p50 ≈ 50 ms and p95 ≈ 100 ms in every run, at 400 deliveries/s, with the CPUs far from full. After an empty claim, a worker sleeps `poll-interval-min` (100 ms). Work arriving during that sleep waits up to 100 ms, on average about half. The queue samples agree: never more than about 40 due tasks, which is 100 ms of arrivals. I haven't proved it by changing the interval, so it's an inference. But it tells me where the next win is. `LISTEN/NOTIFY` as a wake-up hint on top of polling (ADR 0004) would cut that wait, and polling would stay as the safety net, because notifications aren't stored.
+
+**The test harness can be the bottleneck.** The test receiver kept every request in a `CopyOnWriteArrayList`. That's fine for a chaos test with hundreds of requests, but over a load run it's quadratic: request 200,000 copies 200,000 references. I'd have been measuring my receiver. Before trusting a load number, ask what else is in the path.
+
+**Isolation from my own stack.** The load test runs its own Compose project, `steadyflow-load`, with its own ports, image tag (`:load`), volume and generated credentials. It never reads `deploy/.env`. Before the runs I stopped my own stack's crash-looping containers, because they shared the same 4 CPUs. The summary records which other containers were running, so that noise is visible if it's there.

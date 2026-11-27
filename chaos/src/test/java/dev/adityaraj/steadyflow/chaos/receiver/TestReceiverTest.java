@@ -10,6 +10,12 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -110,6 +116,27 @@ class TestReceiverTest {
                 HttpResponse.BodyHandlers.ofString()).body();
         assertThat(records).contains("\"endpoint\":\"b\"").contains("\"webhook_id\":\"" + ID + "\"")
                 .contains("\"verified\":true");
+    }
+
+    @Test
+    void recordsEveryConcurrentRequestAndAppliesTheIdOnce() throws Exception {
+        int requests = 200;
+        CountDownLatch go = new CountDownLatch(1);
+        List<Future<HttpResponse<String>>> sent = new ArrayList<>();
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < requests; i++) {
+                sent.add(pool.submit(() -> {
+                    go.await();
+                    return send("a", ID, TIMESTAMP, SIGNATURE);
+                }));
+            }
+            go.countDown();
+            for (Future<HttpResponse<String>> response : sent) {
+                assertThat(response.get().statusCode()).isEqualTo(200);
+            }
+        }
+        assertThat(receiver.received("a")).hasSize(requests);
+        assertThat(receiver.applied("a")).containsExactly(ID);
     }
 
     private URI control(String path) {

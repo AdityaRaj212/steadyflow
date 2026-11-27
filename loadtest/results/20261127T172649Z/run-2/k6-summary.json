@@ -1,0 +1,28 @@
+{
+  "config": {
+    "rate": 200,
+    "duration": "10m",
+    "warmup": "30s",
+    "tenants": 10,
+    "endpoints_per_event": 2,
+    "max_vus": 300
+  },
+  "ingest_ms": {
+    "min": 0.993,
+    "med": 1.549,
+    "p(90)": 3.907,
+    "p(95)": 5.584,
+    "p(99)": 725.8944399999987,
+    "max": 9912.866
+  },
+  "requests": 117908,
+  "failed_rate": 0.0015775011025545341,
+  "dropped_iterations": 2093,
+  "vus_max": 350,
+  "thresholds": {
+    "http_reqs{scenario:measure} count>0": true,
+    "dropped_iterations{scenario:measure} count==0": false,
+    "http_req_duration{scenario:measure} p(99)<100": false,
+    "http_req_failed{scenario:measure} rate==0": false
+  }
+}

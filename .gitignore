@@ -62,4 +62,6 @@ pgdata/
 # Test and load-test output
 test-output/
 k6-results/
+# Load-test container logs (loadtest/run.sh); the numbers next to them are kept
+loadtest/results/**/*.log.gz
 *.hprof

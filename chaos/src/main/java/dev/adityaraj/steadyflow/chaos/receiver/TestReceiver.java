@@ -15,9 +15,10 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -62,7 +63,9 @@ public final class TestReceiver implements AutoCloseable {
     private final Map<String, byte[]> secrets = new ConcurrentHashMap<>();
     private final Map<String, Mode> modes = new ConcurrentHashMap<>();
     private final Map<String, Set<String>> applied = new ConcurrentHashMap<>();
-    private final List<Received> received = new CopyOnWriteArrayList<>();
+    // Appends are O(1) and lock-free; iteration is in arrival order. A CopyOnWriteArrayList copies the whole
+    // array on every append, which is quadratic over a load run's hundreds of thousands of requests.
+    private final Queue<Received> received = new ConcurrentLinkedQueue<>();
 
     private TestReceiver(HttpServer server, ExecutorService executor, Clock clock, Duration tolerance, Duration hangFor) {
         this.server = server;

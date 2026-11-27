@@ -1,11 +1,13 @@
 # Local stack: PostgreSQL, one API container and two worker containers from one image (ADR 0003),
 # plus the test receiver that webhooks are delivered to.
 # Usage (from this directory): cp .env.example .env, fill it in, then docker compose up --build
+# The image tag and host ports default to the values below; loadtest/run.sh overrides them (HOST_*_PORT,
+# IMAGE_TAG) to run a second, throwaway copy of this stack next to yours.
 
 name: steadyflow
 
 x-app: &app
-  image: steadyflow/webhook-service:dev
+  image: steadyflow/webhook-service:${IMAGE_TAG:-dev}
   build:
     context: ..
     dockerfile: deploy/Dockerfile
@@ -40,7 +42,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
     ports:
       # Bound to the host's loopback only, for running the app or psql from the host.
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${HOST_POSTGRES_PORT:-5432}:5432"
     volumes:
       # PostgreSQL 18 images keep data under /var/lib/postgresql/18/docker, so the volume mounts the parent.
       - pgdata:/var/lib/postgresql
@@ -56,10 +58,10 @@ services:
       <<: *app-env
       STEADYFLOW_ROLES: api
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${HOST_API_PORT:-8080}:8080"
       # Health and metrics, on the host's loopback only. The workers' are reachable inside the Compose
       # network only: docker compose exec worker curl -s localhost:8081/actuator/metrics
-      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:${HOST_MANAGEMENT_PORT:-8081}:8081"
 
   worker:
     <<: *app
@@ -75,12 +77,12 @@ services:
   receiver:
     # Test receiver: workers deliver to http://receiver:9000/hooks/<name>; the host reaches its
     # control API on 127.0.0.1:9000 (deploy/e2e-smoke.sh). Not part of a production deployment.
-    image: steadyflow/test-receiver:dev
+    image: steadyflow/test-receiver:${IMAGE_TAG:-dev}
     build:
       context: ..
       dockerfile: deploy/receiver.Dockerfile
     ports:
-      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:${HOST_RECEIVER_PORT:-9000}:9000"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:9000/_control/health"]
       interval: 5s
