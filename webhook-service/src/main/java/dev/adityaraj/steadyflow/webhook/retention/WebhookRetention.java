@@ -1,7 +1,6 @@
 package dev.adityaraj.steadyflow.webhook.retention;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 
 import dev.adityaraj.steadyflow.engine.EngineMetrics;
@@ -62,6 +61,6 @@ public class WebhookRetention implements StepHandler {
                     + " attempts=" + deleted.attempts() + " secrets=" + secrets + " workflow=" + context.workflowId());
         }
         boolean more = deleted.candidates() == settings.batchSize() || secrets == settings.batchSize();
-        return more ? StepResult.defer(Instant.now()) : StepResult.completed(null);
+        return more ? StepResult.deferNow() : StepResult.completed(null);
     }
 }

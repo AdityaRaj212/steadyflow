@@ -209,6 +209,21 @@ class WorkflowEngineIT {
     }
 
     @Test
+    void deferNowIsDueAtOnceByTheDatabaseClock() {
+        // Counted by hand: a Defer gives its attempt back, so the second claim is attempt 1 again.
+        AtomicInteger calls = new AtomicInteger();
+        WorkflowRegistry registry = registry("again",
+                c -> calls.incrementAndGet() == 1 ? StepResult.deferNow() : StepResult.completed(null));
+        db.engine(registry).start("again", "k", "p", "{}");
+        StepProcessor processor = db.processor(registry, "w1");
+
+        assertThat(processor.process(claimOne("w1"))).contains(Decision.DEFERRED);
+
+        assertThat(db.jdbc.sql("SELECT run_at <= now() FROM engine.task").query(Boolean.class).single()).isTrue();
+        assertThat(processor.process(claimOne("w1"))).contains(Decision.COMPLETED);
+    }
+
+    @Test
     void inspectOfAnUnknownWorkflowIsEmpty() {
         WorkflowEngine engine = db.engine(registry("order", c -> StepResult.completed(null)));
         assertThat(engine.inspect(UUID.randomUUID())).isEmpty();

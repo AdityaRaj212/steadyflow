@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security) and M5 (chaos suite and metrics) are done. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`. M6 (retention and load baseline) is built and in review: the k6 baseline ran three times, and the numbers are under [Measured results](#measured-results).**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is in progress: delayed steps are built and in review; replay and the advanced k6 scenarios are next.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -49,6 +49,7 @@ What exists today:
   - signing secrets that expired more than `retention.completed` ago.
 
   It never deletes running work or anything inside its window. Each step execution deletes one batch of `retention.batch-size` rows (default 1000) in one short transaction, then defers itself while there is more. A delivery being requeued while the clean-up looks at it is kept.
+- **Delayed steps (M7, F-11, ADR 0006).** A step can declare a delay with `StepDefinition.withDelay(...)`. When it is scheduled, after the previous step completes or, for the first step, when the workflow starts, its task gets `run_at = now() + delay` by the database clock, in the same transaction. There is no separate timer store: a delayed step is claimed, leased, fenced and recovered like any other task, so it survives restarts and fires late, not never, if every worker is down. The delay applies once: a retry waits for its backoff, and a requeue runs at once. While workers are idle they poll at most every `worker.poll-interval-max` (default 2s), which bounds how late a timer fires; `steadyflow.timer.lateness` records how long each task had been due when it was claimed. The webhook delivery workflow has no delayed steps.
 - **Load baseline (M6).** `loadtest/run.sh` runs the k6 baseline (`loadtest/baseline.js`) against its own throwaway copy of the Compose stack, measures delivery latency from database timestamps (`loadtest/results.sql`), and writes each run, with the median and spread, to `loadtest/results/`. `loadtest/watch.sh` shows a live view during a run. Results are under [Measured results](#measured-results).
 
 Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
@@ -312,7 +313,8 @@ Known limitations:
   - [x] M3: engine reliability
   - [x] M4: protection and security
   - [x] M5: chaos suite and metrics
-  - [ ] M6 to M8: see [docs/plan.md](docs/plan.md)
+  - [x] M6: retention and load baseline
+  - [ ] M7 to M8: see [docs/plan.md](docs/plan.md)
 
 ## Documentation
 

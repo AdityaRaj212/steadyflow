@@ -16,8 +16,11 @@ import javax.sql.DataSource;
 
 import dev.adityaraj.steadyflow.chaos.receiver.TestReceiver;
 import dev.adityaraj.steadyflow.engine.EngineMetrics;
+import dev.adityaraj.steadyflow.engine.api.StepContext;
+import dev.adityaraj.steadyflow.engine.api.StepResult;
 import dev.adityaraj.steadyflow.engine.retention.RetentionSettings;
 import dev.adityaraj.steadyflow.webhook.testing.WebhookTestApp;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -130,6 +133,27 @@ class RetentionIT {
         assertThat(eventExists(delivered)).isFalse();
         assertThat(inFlight).allMatch(RetentionIT::eventExists);
         app.receiver.setMode(hanging, TestReceiver.Mode.OK);
+    }
+
+    @Test
+    void aFullBatchDefersToNowByTheDatabaseClockNotTheWorkers() {
+        String key = app.newTenant("retention-defer");
+        String name = "defer-" + UUID.randomUUID();
+        app.newReceiverEndpoint(key, name, List.of("r.defer"));
+        String delivered = post(key, "defer-1", "r.defer");
+        awaitStatus(key, delivered, "DELIVERED");
+        age(delivered, "10 minutes");
+        WebhookRetention retention = new WebhookRetention(app.context.getBean(WebhookRetentionRepository.class),
+                new TransactionTemplate(app.context.getBean(PlatformTransactionManager.class)),
+                new RetentionSettings(Duration.ofMinutes(1), Duration.ofMinutes(1), 1),
+                new EngineMetrics(new SimpleMeterRegistry()));
+
+        StepResult result = retention.execute(new StepContext(UUID.randomUUID(), WebhookRetention.WORKFLOW_TYPE, 0, 1,
+                "{}", List.of()));
+
+        // A batch of 1 with an old event is full. A time from this JVM's clock would be in the database's future
+        // whenever the JVM's clock is ahead, and the next batch would wait that long.
+        assertThat(result).isInstanceOfSatisfying(StepResult.Defer.class, d -> assertThat(d.until()).isEmpty());
     }
 
     @Test

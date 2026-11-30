@@ -16,6 +16,7 @@ import java.util.concurrent.Future;
 
 import dev.adityaraj.steadyflow.engine.api.Decision;
 import dev.adityaraj.steadyflow.engine.api.RetryPolicy;
+import dev.adityaraj.steadyflow.engine.api.StepContext;
 import dev.adityaraj.steadyflow.engine.api.StepDefinition;
 import dev.adityaraj.steadyflow.engine.api.StepResult;
 import dev.adityaraj.steadyflow.engine.api.WorkflowDefinition;
@@ -42,6 +43,7 @@ class RetentionIT {
     private static EngineTestDatabase db;
     private SimpleMeterRegistry meters;
     private WorkflowRegistry registry;
+    private EngineRetention retention;
 
     @BeforeAll
     static void startDatabase() {
@@ -57,7 +59,7 @@ class RetentionIT {
     void reset() {
         db.reset();
         meters = new SimpleMeterRegistry();
-        EngineRetention retention = new EngineRetention(new HistoryRepository(db.jdbc), db.transaction, WINDOWS,
+        retention = new EngineRetention(new HistoryRepository(db.jdbc), db.transaction, WINDOWS,
                 new EngineMetrics(meters));
         registry = new WorkflowRegistry(List.of(
                 new WorkflowDefinition("t", List.of(new StepDefinition("only",
@@ -163,6 +165,20 @@ class RetentionIT {
         assertThat(db.jdbc.sql("SELECT count(*) FROM engine.step_attempt WHERE workflow_id = :id")
                 .param("id", retentionRun).query(Long.class).single())
                 .as("deferrals leave no attempt rows, only the completing one").isEqualTo(1);
+    }
+
+    @Test
+    void aFullBatchDefersToNowByTheDatabaseClockNotTheWorkers() {
+        for (int i = 0; i < 3; i++) {
+            finished("old-" + i, false, "8 days");
+        }
+
+        StepResult result = retention.execute(new StepContext(UUID.randomUUID(), EngineRetention.WORKFLOW_TYPE, 0, 1,
+                "{}", List.of()));
+
+        // A time from this JVM's clock would be in the database's future whenever the JVM's clock is ahead, and
+        // the next batch would wait that long (design.md section 2: all timer times come from the database clock).
+        assertThat(result).isInstanceOfSatisfying(StepResult.Defer.class, d -> assertThat(d.until()).isEmpty());
     }
 
     /** A one-step run, completed or dead-lettered, whose finishing time is moved back by {@code age}. */

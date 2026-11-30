@@ -1,6 +1,7 @@
 package dev.adityaraj.steadyflow.engine;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -302,9 +303,13 @@ public class StepProcessor {
                 } else {
                     int next = task.stepIndex() + 1;
                     steps.insertPending(task.workflowId(), next);
-                    tasks.insert(task.workflowId(), next, TaskKind.EXECUTE, task.partitionKey());
+                    // A delayed step (F-11) is the same insert with a later run_at, in this same transaction: the
+                    // timer exists if and only if this step's result commits.
+                    Duration delay = definition.step(next).delay();
+                    tasks.insert(task.workflowId(), next, TaskKind.EXECUTE, task.partitionKey(), delay);
                     workflows.advance(task.workflowId(), next);
-                    log.info("step completed: " + describe(task) + " next=" + next);
+                    log.info("step completed: " + describe(task) + " next=" + next
+                            + (delay.isZero() ? "" : " nextDelay=" + delay));
                 }
                 yield finish(completed.hook(), Decision.COMPLETED);
             }
@@ -329,12 +334,12 @@ public class StepProcessor {
             case StepResult.Fail fail -> deadLetter(task, "FAILED", fail.error(), fail.hook());
             case StepResult.Defer defer -> {
                 // "Not now, and not a failure": give the attempt back and leave no attempt row (ADR 0004).
-                if (!tasks.returnUncountedFenced(task.id(), task.leaseToken(), defer.until())) {
+                if (!tasks.returnUncountedFenced(task.id(), task.leaseToken(), defer.until().orElse(null))) {
                     throw new LeaseLostException(task.id(), task.leaseToken());
                 }
                 steps.deleteAttempt(task.workflowId(), task.stepIndex(), task.attempt());
                 steps.setStatus(task.workflowId(), task.stepIndex(), StepStatus.PENDING);
-                log.info("step deferred: " + describe(task) + " until=" + defer.until());
+                log.info("step deferred: " + describe(task) + " until=" + defer.until().map(Instant::toString).orElse("now"));
                 yield Decision.DEFERRED;
             }
         };

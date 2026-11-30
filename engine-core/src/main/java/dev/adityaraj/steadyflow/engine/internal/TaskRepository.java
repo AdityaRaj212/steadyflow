@@ -31,9 +31,18 @@ public class TaskRepository {
         this.jdbc = jdbc;
     }
 
-    /** Schedules a step. The caller's transaction must be open. */
+    /** Schedules a step, due at once. The caller's transaction must be open. */
     public void insert(UUID workflowId, int stepIndex, TaskKind kind, String partitionKey) {
-        insertRequeued(workflowId, stepIndex, kind, partitionKey, 0);
+        insert(workflowId, stepIndex, kind, partitionKey, Duration.ZERO);
+    }
+
+    /**
+     * Schedules a step, due {@code delay} from now by the database clock (F-11, ADR 0006): a delayed step is an
+     * ordinary task whose {@code run_at} is in the future, so the claim query needs no change. The caller's
+     * transaction must be open.
+     */
+    public void insert(UUID workflowId, int stepIndex, TaskKind kind, String partitionKey, Duration delay) {
+        insertAt(workflowId, stepIndex, kind, partitionKey, delay, 0);
     }
 
     /**
@@ -41,14 +50,21 @@ public class TaskRepository {
      * {@code lastAttempt + 1}, and the retry limit counts from there (design.md section 5.4).
      */
     public void insertRequeued(UUID workflowId, int stepIndex, TaskKind kind, String partitionKey, int lastAttempt) {
+        insertAt(workflowId, stepIndex, kind, partitionKey, Duration.ZERO, lastAttempt);
+    }
+
+    private void insertAt(UUID workflowId, int stepIndex, TaskKind kind, String partitionKey, Duration delay,
+                          int lastAttempt) {
         jdbc.sql("""
                 INSERT INTO engine.task (workflow_id, step_index, kind, partition_key, run_at, attempt, requeued_at_attempt)
-                VALUES (:workflowId, :stepIndex, :kind, :partitionKey, now(), :attempt, :attempt)
+                VALUES (:workflowId, :stepIndex, :kind, :partitionKey, now() + make_interval(secs => :delaySeconds),
+                        :attempt, :attempt)
                 """)
                 .param("workflowId", workflowId)
                 .param("stepIndex", stepIndex)
                 .param("kind", kind.name())
                 .param("partitionKey", partitionKey)
+                .param("delaySeconds", seconds(delay))
                 .param("attempt", lastAttempt)
                 .update();
     }

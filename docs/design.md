@@ -424,6 +424,14 @@ stateDiagram-v2
 
 **Options considered.** A separate timer table plus a scheduler that moves due timers into the queue (two places to keep consistent; only worth it if the queue lived somewhere else); an in-memory scheduler (lost on crash, which fails the requirement); the `pg_cron` extension (needs an extension that the stock PostgreSQL image may not include, and is built for periodic jobs rather than one timer per workflow).
 
+> **Built in Phase 3 (2026-11-29), M7 slice 1, as ADR 0006 decided.** The details it left open:
+>
+> - **The delay is fixed per step** (`StepDefinition.delay`, default zero), as section 5.1 describes. A delay chosen at run time by the previous step's result, such as "wait until the trial ends", isn't built. It would be a new `StepResult` variant and is left for when a workflow needs it.
+> - **It applies whenever a step is first scheduled,** including the first step when the workflow starts (section 5.2: "inserted (run_at = now, or later if delayed)"), and is measured from that transaction's `now()`.
+> - **It applies once.** A retry waits for its backoff only, and a requeue makes the step due at once: the delay was served before the first attempt, and a requeue is an operator asking for it to run now.
+> - **No new meter.** `steadyflow.timer.lateness` already covers every claim and measures from `run_at`, so a delayed step's lateness counts from its due time, not from when it was scheduled. It isn't tagged by kind, so the p99 target in requirements section 3 can't be read for delayed steps alone; nothing in this repository measures that target yet.
+> - **Tests:** `DelayedStepIT` (scheduling, the first step, retry and requeue) and `DelayedStepWorkerIT`, with real poll loops: a timer scheduled by one worker that then stops is run once by a worker started after it came due, and a timer fires within one maximum poll interval plus a second of slack. The chaos scenario S-12 runs the webhook workflow, which has no delays, so it doesn't exercise timers.
+
 ### D5. Sagas: compensation model (F-15, Could)
 
 **Problem.** A workflow books a hotel, then a flight, then charges a card. The charge fails permanently. There is no transaction spanning three external systems, so the earlier steps must be undone explicitly.
@@ -744,6 +752,7 @@ Each module cleans its own tables. The engine deletes terminal workflows, steps 
 > - **Locking against requeue.** The webhook clean-up locks candidate events, then their deliveries, and re-checks the deliveries before deleting, so a delivery requeued meanwhile is kept. Requeue answers 409 if retention removed the delivery or its run first.
 > - **Expired signing secrets** are deleted too (ADR 0025's follow-up).
 > - **Indexes.** `engine.workflow_run (status, updated_at)` and `webhook.event (created_at)` keep each batch from scanning its table.
+> - **Fixed 2026-11-29 (M7 slice 1): "now" is the database's.** As first built, both clean-ups returned `Defer(Instant.now())`, a time from the worker's clock, against the rule in section 2. With the worker's clock ahead of the database's, each next batch waited that long. `RetentionIT` showed it when the Docker VM's clock fell 30 to 70 ms behind the Mac's. Both now return `StepResult.deferNow()`, a Defer with no time, which the engine records as the database's `now()`. That is the path graceful shutdown already used to give a task back.
 
 ## 7. More flows
 
@@ -870,7 +879,7 @@ Gauges that need a query (oldest due age, DLQ size) are refreshed by one periodi
 > **Built in Phase 3 (2026-11-24), M5 slice 4 ([ADR 0026](adr/0026-metrics-with-micrometer-on-a-separate-management-port.md)).** Every meter in the table exists except `steadyflow.retention.deleted`, which comes with retention in M6 (built 2026-11-26, tagged with the table). What changed from the proposal:
 >
 > - **Two meters where the table has `lease_lost`.** `steadyflow.tasks.lease_expired` is counted by the worker whose claim takes over a task whose earlier lease ran out, which is a crash or stall recovery. `steadyflow.tasks.lease_lost` (tag `stage`: `start`, `running`, `record`, `return`) is counted by the worker that finds its own lease gone. A stale write rejected by the fence is `stage=record`.
-> - **Lateness covers every claim.** `steadyflow.timer.lateness` is how long a task had been due when it was claimed, by the database clock. The claim statement returns it from the row's `run_at` before the update. Every task is a timer (D4), so this covers new tasks, retries, deferrals and expired leases. Delayed steps (F-11) will add one more kind.
+> - **Lateness covers every claim.** `steadyflow.timer.lateness` is how long a task had been due when it was claimed, by the database clock. The claim statement returns it from the row's `run_at` before the update. Every task is a timer (D4), so this covers new tasks, retries, deferrals and expired leases. Delayed steps (F-11, built in M7) are one more kind.
 > - **Counted after commit.** Engine results are counted once their transaction has committed, and circuit transitions in an after-commit hook, so a rolled-back result is never counted. Delivery durations are recorded when the HTTP call ends, since the call happened either way.
 > - **Gauges are refreshed by each worker,** every `worker.gauge-refresh` (default 15s), and show NaN after a failed refresh. Every worker reports the same system-wide value, so aggregate with max.
 > - **Tags.** `delivery.duration` is tagged `outcome`: `success`, `http_error`, `timeout`, `network_error` or `interrupted`. `circuit.transitions` is tagged `from` and `to` with the state names. `ratelimit.rejected` is tagged `limit`: `ingest`, `management` or `auth_failure`. There are no tenant or endpoint tags.

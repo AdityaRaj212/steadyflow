@@ -331,3 +331,23 @@ The limit only applies where the delivery would be held back. A delivery that ca
 **The test harness can be the bottleneck.** The test receiver kept every request in a `CopyOnWriteArrayList`. That's fine for a chaos test with hundreds of requests, but over a load run it's quadratic: request 200,000 copies 200,000 references. I'd have been measuring my receiver. Before trusting a load number, ask what else is in the path.
 
 **Isolation from my own stack.** The load test runs its own Compose project, `steadyflow-load`, with its own ports, image tag (`:load`), volume and generated credentials. It never reads `deploy/.env`. Before the runs I stopped my own stack's crash-looping containers, because they shared the same 4 CPUs. The summary records which other containers were running, so that noise is visible if it's there.
+
+## M7. Should items
+
+### Delayed steps: a timer is just a row with a later `run_at`
+
+**No scheduler, on purpose.** "Run step 2 an hour after step 1" sounds like it needs a timer service. It doesn't. The completion transaction already inserts the next step's task with `run_at = now()`; a delayed step inserts it with `run_at = now() + delay`. The claim query asks for `run_at <= now()`, so the task is invisible until it's due and then looks like any other. That one choice gives timers leases, fencing, retries and crash recovery without a line of timer-specific code. A separate timer table would have meant two stores to keep consistent; an in-memory scheduler loses every timer on a crash.
+
+**Atomic with the step before it.** The timer row is written in the same transaction as the previous step's result. So either both exist or neither does. There's no window where step 1 is recorded but its timer is lost, or a timer exists for a step whose result rolled back.
+
+**Survives restarts because nothing is in memory.** The worker that scheduled the timer can stop, and the one that runs it may never have heard of the workflow. The test does exactly that: worker 1 runs step 1 and stops; after the delay, a fresh worker 2 claims step 2. If every worker is down when it comes due, it fires when one comes back: late, but never lost.
+
+**The database clock, again.** `run_at` is `now() + delay` in PostgreSQL, so workers with skewed clocks can't fire it early. A detail worth knowing: `now()` is the transaction's start time, so the previous step's `finished_at` and the timer's `run_at` share one `now()` and are exactly `delay` apart. The test can check that with `=` instead of "roughly".
+
+**How late, and why.** An idle worker's poll pause doubles from 100 ms up to `poll-interval-max` (2 s). So a timer that comes due while workers are idle can wait up to about 2 s. Under load the pause stays near 100 ms. That's the same polling floor I found in the load baseline. Lateness is measured from `run_at`, so it's the right number for the F-11 target, but it isn't tagged by task kind, so I can't yet read it for timers alone.
+
+**The delay applies once.** Retries use their own backoff, and a requeue runs at once. Applying the delay again on a retry would make an hour-delayed step that fails transiently wait another hour per attempt. That's a policy, not a bug, so I wrote a test for each and broke the code on purpose to see them fail.
+
+**A bug the clock found.** The full build failed in a retention test from M6, not in anything I'd touched. Both clean-ups deferred to "now" with `Instant.now()`, the worker's clock, and the claim compares against the database's `now()`. The Docker VM's clock had drifted 30 to 70 ms behind the Mac's. I measured it by reading the database's time between two host timestamps and getting a time earlier than the first one. So "now" by the worker was still in the database's future, and the task wasn't due yet. It passed in M6 only because the clocks happened to agree then. That's the same rule as leases (INV-6): any time the database compares against must come from the database. The fix is `StepResult.deferNow()`, a Defer with no time, which the engine fills in with the database's `now()`. The new tests check that the step returns no time at all. So they fail every time against the old code, not only when the clocks drift.
+
+**Fixed per step, not chosen at run time.** The delay is part of the step's definition. A delay computed by the previous step ("wait until the trial ends") is more flexible, but nothing needs it yet, and it would mean a new kind of step result. Simple first; add it when a workflow needs it.

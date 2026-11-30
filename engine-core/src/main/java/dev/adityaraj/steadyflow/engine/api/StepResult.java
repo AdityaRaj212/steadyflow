@@ -46,10 +46,11 @@ public sealed interface StepResult {
     }
 
     /**
-     * "Not now, and not a failure", such as an endpoint whose circuit is open: run again at {@code until}.
-     * The attempt is not counted and leaves no attempt row.
+     * "Not now, and not a failure", such as an endpoint whose circuit is open: run again at {@code until}, or at
+     * once by the database clock if it is empty ({@link #deferNow()}). The attempt is not counted and leaves no
+     * attempt row.
      */
-    record Defer(Instant until) implements StepResult {
+    record Defer(Optional<Instant> until) implements StepResult {
         public Defer {
             Objects.requireNonNull(until, "until");
         }
@@ -67,7 +68,16 @@ public sealed interface StepResult {
         return new Fail(error, Optional.empty());
     }
 
+    /** Run again at {@code until}. Take it from the database clock, not this process's (design.md section 2). */
     static Defer defer(Instant until) {
-        return new Defer(until);
+        return new Defer(Optional.of(until));
+    }
+
+    /**
+     * Give the task back, due at once by the database clock, without counting the attempt: for a step that did part
+     * of its work and has more to do, such as one batch of a clean-up.
+     */
+    static Defer deferNow() {
+        return new Defer(Optional.empty());
     }
 }

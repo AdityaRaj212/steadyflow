@@ -1,7 +1,6 @@
 package dev.adityaraj.steadyflow.engine.retention;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 
 import dev.adityaraj.steadyflow.engine.EngineMetrics;
@@ -21,7 +20,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * period, deletes finished runs older than their window.
  *
  * <p>Each execution of its one step deletes one batch in one short transaction. A full batch means more may be
- * left, so the step defers itself to now: the engine gives it back to the queue without counting an attempt,
+ * left, so the step defers itself to now by the database clock: the engine gives it back to the queue without counting an attempt,
  * and the next claim, by any worker, deletes the next batch. So the engine's own loop is the batch loop. A
  * crash loses at most one uncommitted batch, the step never runs long enough to meet its timeout or to need
  * heartbeats, and between batches other work gets its turn. Deleting is idempotent, so a repeated batch is
@@ -63,6 +62,6 @@ public class EngineRetention implements StepHandler {
             log.info("retention deleted a batch: runs=" + deleted.runs() + " steps=" + deleted.steps()
                     + " attempts=" + deleted.attempts() + " workflow=" + context.workflowId());
         }
-        return deleted.runs() == settings.batchSize() ? StepResult.defer(Instant.now()) : StepResult.completed(null);
+        return deleted.runs() == settings.batchSize() ? StepResult.deferNow() : StepResult.completed(null);
     }
 }

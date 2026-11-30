@@ -72,8 +72,10 @@ public class WorkflowEngine {
                 return new StartResult(existing, false);
             }
             steps.insertPending(id, 0);
-            tasks.insert(id, 0, TaskKind.EXECUTE, partitionKey);
-            log.info("workflow started: type=" + workflowType + " workflow=" + id + " partition=" + partitionKey);
+            Duration delay = definition.step(0).delay();
+            tasks.insert(id, 0, TaskKind.EXECUTE, partitionKey, delay);
+            log.info("workflow started: type=" + workflowType + " workflow=" + id + " partition=" + partitionKey
+                    + (delay.isZero() ? "" : " firstStepDelay=" + delay));
             return new StartResult(id, true);
         });
     }
