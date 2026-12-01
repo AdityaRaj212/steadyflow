@@ -157,6 +157,46 @@ class RetentionIT {
     }
 
     @Test
+    void anEventIsDeletedTogetherWithItsReplays() {
+        String key = app.newTenant("retention-replayed");
+        String name = "replayed-" + UUID.randomUUID();
+        app.newReceiverEndpoint(key, name, List.of("r.replayed"));
+        String event = post(key, "replayed", "r.replayed");
+        awaitStatus(key, event, "DELIVERED");
+        String replayId = replay(key, deliveryId(key, event));
+        awaitDelivery(key, replayId, "DELIVERED");
+        age(event, "10 minutes");
+
+        // replay_of points from one delivery to another of the same event; both go in one statement, and PostgreSQL
+        // checks the foreign key at the end of it.
+        deleteWithOneMinuteWindows();
+
+        assertThat(eventExists(event)).isFalse();
+        assertThat(app.jdbc.sql("SELECT count(*) FROM webhook.delivery WHERE id = CAST(:id AS uuid)")
+                .param("id", replayId).query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void anEventWhoseReplayIsStillInFlightIsKept() {
+        String key = app.newTenant("retention-replaying");
+        String name = "replaying-" + UUID.randomUUID();
+        app.newReceiverEndpoint(key, name, List.of("r.replaying"));
+        String event = post(key, "replaying", "r.replaying");
+        awaitStatus(key, event, "DELIVERED");
+        app.receiver.setMode(name, TestReceiver.Mode.HANG);
+        replay(key, deliveryId(key, event));
+        // Two attempts: the original's, and the replay's, written before its HTTP call. The receiver records a
+        // request only once it answers.
+        WebhookTestApp.await("the replay to be in flight", WAIT, () -> attemptCount(event) == 2);
+        age(event, "10 minutes");
+
+        deleteWithOneMinuteWindows();
+
+        assertThat(eventExists(event)).as("its replay is not finished").isTrue();
+        app.receiver.setMode(name, TestReceiver.Mode.OK);
+    }
+
+    @Test
     void anIdempotencyKeyCanBeUsedAgainOnceItsEventIsDeleted() {
         String key = app.newTenant("retention-key");
         String name = "key-" + UUID.randomUUID();
@@ -270,6 +310,29 @@ class RetentionIT {
                 UPDATE engine.workflow_run SET updated_at = updated_at - CAST(:age AS interval)
                 WHERE id IN (SELECT workflow_id FROM webhook.delivery WHERE event_id = CAST(:id AS uuid))
                 """).param("age", age).param("id", eventId).update();
+    }
+
+    private static String replay(String key, String deliveryId) {
+        WebhookTestApp.Reply reply = app.send("POST", "/v1/deliveries/" + deliveryId + "/replay", key,
+                Map.of("Idempotency-Key", "replay-" + deliveryId), null);
+        assertThat(reply.status()).as(reply.body()).isEqualTo(202);
+        return reply.json().get("id").asString();
+    }
+
+    private static void awaitDelivery(String key, String deliveryId, String status) {
+        WebhookTestApp.await("delivery " + deliveryId + " to be " + status, WAIT, () -> status.equals(
+                app.get("/v1/deliveries/" + deliveryId, key).json().get("status").asString()));
+    }
+
+    /** Batches with 1-minute windows until one comes back short, as the clean-up step would. */
+    private static void deleteWithOneMinuteWindows() {
+        TransactionTemplate transaction = new TransactionTemplate(app.context.getBean(PlatformTransactionManager.class));
+        WebhookRetentionRepository history = app.context.getBean(WebhookRetentionRepository.class);
+        RetentionSettings settings = new RetentionSettings(Duration.ofMinutes(1), Duration.ofMinutes(1), 100);
+        WebhookRetentionRepository.Deleted last;
+        do {
+            last = transaction.execute(status -> history.deleteFinishedEvents(settings));
+        } while (last.candidates() == settings.batchSize());
     }
 
     private static boolean eventExists(String eventId) {

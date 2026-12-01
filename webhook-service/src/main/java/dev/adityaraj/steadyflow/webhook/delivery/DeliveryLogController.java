@@ -14,25 +14,27 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * The delivery log (F-18): deliveries by endpoint, status and time, and each delivery's attempts. Also the
- * one action on a delivery: requeueing it from the dead-letter queue (F-5).
+ * The delivery log (F-18): deliveries by endpoint, status and time, and each delivery's attempts. Also the two
+ * actions on a delivery: requeueing it from the dead-letter queue (F-5), and replaying it (F-12).
  */
 @RestController
 @RequestMapping("/v1/deliveries")
 @ConditionalOnRole(Role.API)
 public class DeliveryLogController {
 
-    public record DeliveryResponse(UUID id, UUID eventId, UUID endpointId, DeliveryStatus status, Instant createdAt,
-                                   Instant updatedAt) {
+    /** {@code replayOf} is the delivery this one replays (ADR 0028), or null. */
+    public record DeliveryResponse(UUID id, UUID eventId, UUID endpointId, DeliveryStatus status, UUID replayOf,
+                                   Instant createdAt, Instant updatedAt) {
         public static DeliveryResponse of(DeliveryRepository.DeliveryRow row) {
-            return new DeliveryResponse(row.id(), row.eventId(), row.endpointId(), row.status(), row.createdAt(),
-                    row.updatedAt());
+            return new DeliveryResponse(row.id(), row.eventId(), row.endpointId(), row.status(), row.replayOf(),
+                    row.createdAt(), row.updatedAt());
         }
     }
 
@@ -46,10 +48,12 @@ public class DeliveryLogController {
 
     private final DeliveryRepository deliveries;
     private final RequeueService requeue;
+    private final ReplayService replay;
 
-    DeliveryLogController(DeliveryRepository deliveries, RequeueService requeue) {
+    DeliveryLogController(DeliveryRepository deliveries, RequeueService requeue, ReplayService replay) {
         this.deliveries = deliveries;
         this.requeue = requeue;
+        this.replay = replay;
     }
 
     @GetMapping
@@ -85,5 +89,16 @@ public class DeliveryLogController {
     @ResponseStatus(HttpStatus.ACCEPTED)
     DeliveryResponse requeue(@RequestAttribute(ApiKeyFilter.TENANT_ID) UUID tenantId, @PathVariable UUID id) {
         return DeliveryResponse.of(requeue.requeue(tenantId, id));
+    }
+
+    /**
+     * 202: a new delivery of the same event, PENDING; its outcome comes later (F-12, ADR 0028). A repeat with the
+     * same {@code Idempotency-Key} returns the same replay.
+     */
+    @PostMapping("/{id}/replay")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    DeliveryResponse replay(@RequestAttribute(ApiKeyFilter.TENANT_ID) UUID tenantId, @PathVariable UUID id,
+                            @RequestHeader(name = "Idempotency-Key", required = false) String idempotencyKey) {
+        return DeliveryResponse.of(replay.replay(tenantId, id, idempotencyKey));
     }
 }

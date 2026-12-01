@@ -629,6 +629,8 @@ stateDiagram-v2
 - **Range replay** (endpoint, time range, status filter): selects matching deliveries and creates replays in batches, each in its own transaction. This is first on the cut line; single replay stays.
 - **Requeue** (section 5.4) differs from replay: it resumes the same dead-lettered workflow, while replay starts a new delivery.
 
+> **Built in Phase 3 (2026-11-30), M7 slice 2, single delivery ([ADR 0028](adr/0028-replay-a-single-delivery-as-a-new-delivery.md)).** "Keyed by the replay request" means a required `Idempotency-Key`, used as the engine run's key, `replay:<delivery id>:<key>`. Only a DELIVERED or DEAD_LETTERED delivery to an enabled endpoint can be replayed. A replay locks the event `FOR KEY SHARE`, then the delivery `FOR UPDATE`, which is retention's order, so it waits for a requeue or a deletion in progress and sees its result, and it can't deadlock with retention. `ReplayIT` shows the deadlock when the event lock is removed. Migration V8 adds a partial index on `replay_of`. Without it, the foreign key check made every delivery that retention deleted scan the table, which was already true before replay. Range replay is the next part.
+
 ### D11. Tenant fairness (S-9 Must, F-14 Could)
 
 **Problem.** Tenant A sends a burst of 100,000 events. Tenant B sends one. With plain oldest-first claiming, B's event waits behind all of A's.

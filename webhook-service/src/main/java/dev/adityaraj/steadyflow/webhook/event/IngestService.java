@@ -9,6 +9,7 @@ import java.util.UUID;
 import dev.adityaraj.steadyflow.engine.WorkflowEngine;
 import dev.adityaraj.steadyflow.webhook.api.BadRequestException;
 import dev.adityaraj.steadyflow.webhook.api.ConflictException;
+import dev.adityaraj.steadyflow.webhook.api.IdempotencyKeys;
 import dev.adityaraj.steadyflow.webhook.delivery.DeliveryConfig;
 import dev.adityaraj.steadyflow.webhook.delivery.DeliveryInput;
 import dev.adityaraj.steadyflow.webhook.delivery.DeliveryRepository;
@@ -36,7 +37,6 @@ public class IngestService {
     }
 
     private static final Log log = LogFactory.getLog(IngestService.class);
-    private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 255;
 
     private final EventRepository events;
     private final EndpointRepository endpoints;
@@ -86,11 +86,7 @@ public class IngestService {
     }
 
     private void validate(String idempotencyKey, String eventType, byte[] payload) {
-        if (idempotencyKey == null || idempotencyKey.isBlank() || idempotencyKey.length() > MAX_IDEMPOTENCY_KEY_LENGTH
-                || !idempotencyKey.chars().allMatch(c -> c >= 0x21 && c <= 0x7e)) {
-            throw new BadRequestException("Idempotency-Key header is required: 1 to " + MAX_IDEMPOTENCY_KEY_LENGTH
-                    + " printable ASCII characters");
-        }
+        IdempotencyKeys.require(idempotencyKey);
         if (!EventType.isValid(eventType)) {
             throw new BadRequestException("Event-Type header is required: lowercase letters, digits, '.', '_' and '-',"
                     + " up to 64 characters");

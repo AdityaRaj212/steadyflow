@@ -16,8 +16,14 @@ import org.springframework.stereotype.Repository;
 @Repository
 public class DeliveryRepository {
 
-    public record DeliveryRow(UUID id, UUID eventId, UUID endpointId, DeliveryStatus status, Instant createdAt,
-                              Instant updatedAt) {
+    /** @param replayOf the delivery this one replays (ADR 0028), or null for an original */
+    public record DeliveryRow(UUID id, UUID eventId, UUID endpointId, DeliveryStatus status, UUID replayOf,
+                              Instant createdAt, Instant updatedAt) {
+    }
+
+    /** A delivery as a replay sees it once it holds the locks (ADR 0028). */
+    record ReplaySource(UUID id, UUID eventId, UUID endpointId, DeliveryStatus status, boolean endpointEnabled,
+                        boolean endpointDeleted) {
     }
 
     public record AttemptRow(int attemptNo, Instant startedAt, Integer durationMs, Integer httpStatus, String error,
@@ -39,7 +45,7 @@ public class DeliveryRepository {
     public record Filter(UUID endpointId, DeliveryStatus status, Instant from, Instant to, int limit) {
     }
 
-    private static final String COLUMNS = "id, event_id, endpoint_id, status, created_at, updated_at";
+    private static final String COLUMNS = "id, event_id, endpoint_id, status, replay_of, created_at, updated_at";
 
     private final JdbcClient jdbc;
 
@@ -48,16 +54,76 @@ public class DeliveryRepository {
     }
 
     public void insert(UUID id, UUID eventId, UUID endpointId, UUID tenantId, UUID workflowId) {
+        insert(id, eventId, endpointId, tenantId, workflowId, null);
+    }
+
+    /** A new PENDING delivery; {@code replayOf} is the delivery it replays, or null. */
+    void insert(UUID id, UUID eventId, UUID endpointId, UUID tenantId, UUID workflowId, UUID replayOf) {
         jdbc.sql("""
-                INSERT INTO webhook.delivery (id, event_id, endpoint_id, tenant_id, workflow_id, status)
-                VALUES (:id, :eventId, :endpointId, :tenantId, :workflowId, 'PENDING')
+                INSERT INTO webhook.delivery (id, event_id, endpoint_id, tenant_id, workflow_id, status, replay_of)
+                VALUES (:id, :eventId, :endpointId, :tenantId, :workflowId, 'PENDING', :replayOf)
                 """)
                 .param("id", id)
                 .param("eventId", eventId)
                 .param("endpointId", endpointId)
                 .param("tenantId", tenantId)
                 .param("workflowId", workflowId)
+                .param("replayOf", replayOf, java.sql.Types.OTHER)
                 .update();
+    }
+
+    /** The event behind a tenant's delivery, if the delivery is theirs. Takes no lock. */
+    Optional<UUID> eventId(UUID tenantId, UUID deliveryId) {
+        return jdbc.sql("SELECT event_id FROM webhook.delivery WHERE id = :id AND tenant_id = :tenantId")
+                .param("id", deliveryId)
+                .param("tenantId", tenantId)
+                .query(UUID.class)
+                .optional();
+    }
+
+    /**
+     * Locks the event against deletion, {@code FOR KEY SHARE}: waits while retention holds it, and keeps retention
+     * from taking it until this transaction ends (its {@code FOR UPDATE SKIP LOCKED} passes over it). Returns false
+     * if the event is gone. Lock the event before its deliveries, the order retention uses, so the two can't deadlock.
+     */
+    boolean lockEvent(UUID eventId) {
+        return jdbc.sql("SELECT id FROM webhook.event WHERE id = :id FOR KEY SHARE")
+                .param("id", eventId)
+                .query(UUID.class)
+                .optional()
+                .isPresent();
+    }
+
+    /**
+     * Locks the delivery {@code FOR UPDATE} and reads it with its endpoint's state. Waits for a requeue in progress,
+     * so the status read is the committed one.
+     */
+    Optional<ReplaySource> lockForReplay(UUID deliveryId) {
+        return jdbc.sql("""
+                SELECT d.id, d.event_id, d.endpoint_id, d.status, e.enabled, e.deleted_at IS NOT NULL AS deleted
+                FROM   webhook.delivery d
+                JOIN   webhook.endpoint e ON e.id = d.endpoint_id
+                WHERE  d.id = :id
+                FOR UPDATE OF d
+                """)
+                .param("id", deliveryId)
+                .query((rs, rowNum) -> new ReplaySource(
+                        rs.getObject("id", UUID.class),
+                        rs.getObject("event_id", UUID.class),
+                        rs.getObject("endpoint_id", UUID.class),
+                        DeliveryStatus.valueOf(rs.getString("status")),
+                        rs.getBoolean("enabled"),
+                        rs.getBoolean("deleted")))
+                .optional();
+    }
+
+    /** The replay of {@code replayOf} that belongs to the engine run {@code workflowId}: a repeated replay request. */
+    Optional<DeliveryRow> findReplay(UUID replayOf, UUID workflowId) {
+        return jdbc.sql("SELECT " + COLUMNS + " FROM webhook.delivery WHERE replay_of = :replayOf AND workflow_id = :workflowId")
+                .param("replayOf", replayOf)
+                .param("workflowId", workflowId)
+                .query(DeliveryRepository::row)
+                .optional();
     }
 
     Optional<Target> loadTarget(UUID deliveryId) {
@@ -202,6 +268,7 @@ public class DeliveryRepository {
                 rs.getObject("event_id", UUID.class),
                 rs.getObject("endpoint_id", UUID.class),
                 DeliveryStatus.valueOf(rs.getString("status")),
+                rs.getObject("replay_of", UUID.class),
                 rs.getTimestamp("created_at").toInstant(),
                 rs.getTimestamp("updated_at").toInstant());
     }
