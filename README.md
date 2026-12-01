@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is in progress: delayed steps are done, replay of a single delivery is built and in review, and range replay and the advanced k6 scenarios are next.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is in progress: delayed steps and replay of a single delivery are done, range replay is built and in review, and the advanced k6 scenarios are next.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -23,6 +23,7 @@ What exists today:
   - `POST /v1/events` with idempotency keys, a 256 KB cap, and fan-out in the same transaction as the event;
   - delivery signed with the [Standard Webhooks](https://www.standardwebhooks.com/) scheme, and signing-secret rotation: older secrets stay valid for a grace period (default 24h, or 0 for a leaked secret) and every request carries one signature per active secret (ADR 0025);
   - a delivery log of every attempt, requeue of a dead-lettered delivery, and replay of a finished one (M7, ADR 0028): a new delivery of the same event, so the receiver gets the same `webhook-id` again;
+  - range replay of an endpoint's dead-lettered (or delivered) deliveries in a time window (M7, ADR 0029), run in the background in batches of `replay.batch-size` (default 100) with `replay.batch-pause` (default 1s) between full batches. For each event it looks at the endpoint's latest delivery, so replaying the same window again doesn't send an event twice;
   - a circuit breaker per endpoint, shared by all workers through PostgreSQL. After `circuit.failure-threshold` consecutive timeouts, connection errors, 5xx or 429 responses it holds that endpoint's deliveries back without spending attempts, then lets exactly one worker probe it, opening for twice as long after each failed probe (ADR 0012);
   - a bulkhead that caps in-flight requests per endpoint per worker, so a hanging endpoint can't take every worker slot before its circuit opens;
   - rate limits (ADR 0017), as token buckets: per tenant on ingest and, separately, on the rest of the tenant API, kept in PostgreSQL so they hold across API instances; and per client address on failed authentication, in memory, checked before any key is looked up. Limited requests get 429 with `Retry-After`. The operator can override a tenant's limits;
@@ -184,6 +185,8 @@ Every route sends `Authorization: Bearer <key>`. JSON fields are snake_case.
 | `GET /v1/deliveries/{id}`, `GET /v1/deliveries/{id}/attempts` | tenant | One delivery and its attempt log: HTTP status or error, duration, and the start of the response body |
 | `POST /v1/deliveries/{id}/requeue` | tenant | Requeue a `DEAD_LETTERED` delivery. Returns 202 with the delivery back in `PENDING`, and 409 for any other status, or if retention is removing it. It gets `max-attempts` new attempts, and attempt numbers carry on (ADR 0022) |
 | `POST /v1/deliveries/{id}/replay` | tenant | Replay a `DELIVERED` or `DEAD_LETTERED` delivery (ADR 0028). Header: `Idempotency-Key` (required). Returns 202 with a new `PENDING` delivery of the same event to the same endpoint, with `replay_of` set to the delivery replayed, its own attempts and its own max-age. It goes to the endpoint's current URL, signed with its current secrets. Repeating the same key returns the same replay. 409 if the delivery is still in flight, its endpoint is disabled or deleted, or retention removed it. Every delivery in a response carries `replay_of`, null for an original |
+| `POST /v1/endpoints/{id}/replay` | tenant | Replay the endpoint's deliveries in a window (ADR 0029). Header: `Idempotency-Key` (required). Body `{"from": "...", "to": "...", "status": "DEAD_LETTERED"}`: `from` and `to` are required, and `status` is `DEAD_LETTERED` (the default) or `DELIVERED`. For each event first delivered to the endpoint in `[from, to)`, and before the request, the endpoint's latest delivery of that event is replayed if it has that status. Returns 202 with the job, `RUNNING`. Repeating the same key and body returns the same job; the same key with a different body returns 409. 404 for an unknown or deleted endpoint, 409 for a disabled one |
+| `GET /v1/endpoints/{id}/replays/{replay id}` | tenant | A range replay's progress: `state` (`RUNNING`, `COMPLETED` or `FAILED`), `replayed`, and `skipped` (deliveries that changed after they were picked: requeued, replayed by someone else, removed by retention, or their endpoint was disabled) |
 
 Another tenant's resources return 404. A missing, unknown, wrong, revoked or expired key gets 401, and a suspended tenant gets 403. A tenant over its limit gets 429 with `Retry-After` in seconds: `POST /v1/events` spends the `ingest` limit, every other `/v1` route the `management` limit. A client address with too many recent failed authentications gets 429 on every `/v1` and `/admin/v1` route until it cools down. Behind a reverse proxy, set `server.forward-headers-strategy=native` and `server.tomcat.remoteip.internal-proxies` to the proxy's address, so the client address comes from `X-Forwarded-For`; by default the header is ignored, so it can't be spoofed. While PostgreSQL is unreachable, every route that needs it, authentication included, returns 503 and acknowledges nothing. Ingest is idempotent, so retrying with the same `Idempotency-Key` is safe.
 
@@ -321,7 +324,7 @@ Known limitations:
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0027 accepted, 0028 proposed)
+- [Architecture decision records](docs/adr/) (0002 to 0028 accepted, 0029 proposed)
 - [Build plan](docs/plan.md)
 - [Learning notes](docs/learning-notes.md)
 

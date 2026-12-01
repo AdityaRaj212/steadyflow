@@ -70,6 +70,9 @@ public final class WebhookTestApp {
                 "--steadyflow.worker.poll-interval-min=20ms",
                 "--steadyflow.worker.poll-interval-max=100ms",
                 "--steadyflow.http.request-timeout=2s",
+                // Small batches, so range replay tests cross batch boundaries with a handful of deliveries.
+                "--steadyflow.replay.batch-size=2",
+                "--steadyflow.replay.batch-pause=20ms",
                 // Tests poll every 25 ms and share one client address, so the defaults would limit them.
                 // Rate-limit tests set their own limits in an isolated app.
                 "--steadyflow.ratelimit.ingest-rate=100000",

@@ -17,9 +17,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * The webhook service's clean-up (F-23, ADR 0016, ADR 0027): the workflow {@value #WORKFLOW_TYPE} deletes events
- * whose deliveries all finished longer ago than their window, with those deliveries and attempts, and signing
- * secrets that expired that long ago. Like the engine's, each step execution deletes one batch and defers itself
- * while batches come back full.
+ * whose deliveries all finished longer ago than their window, with those deliveries and attempts, signing
+ * secrets that expired that long ago, and finished range replays (ADR 0029). Like the engine's, each step
+ * execution deletes one batch and defers itself while batches come back full.
  *
  * <p>Once an event is deleted its idempotency key can be used again, and replay can no longer reach it. Both are
  * documented behaviour (F-16).
@@ -51,16 +51,20 @@ public class WebhookRetention implements StepHandler {
     public StepResult execute(StepContext context) {
         WebhookRetentionRepository.Deleted deleted = transaction.execute(status -> history.deleteFinishedEvents(settings));
         long secrets = transaction.execute(status -> history.deleteExpiredSecrets(settings.completed(), settings.batchSize()));
+        long rangeReplays = transaction.execute(status -> history.deleteFinishedRangeReplays(settings));
         // Counted after each commit (ADR 0026).
         metrics.retentionDeleted("webhook.event", deleted.events());
         metrics.retentionDeleted("webhook.delivery", deleted.deliveries());
         metrics.retentionDeleted("webhook.delivery_attempt", deleted.attempts());
         metrics.retentionDeleted("webhook.endpoint_secret", secrets);
-        if (deleted.events() > 0 || secrets > 0) {
+        metrics.retentionDeleted("webhook.range_replay", rangeReplays);
+        if (deleted.events() > 0 || secrets > 0 || rangeReplays > 0) {
             log.info("retention deleted a batch: events=" + deleted.events() + " deliveries=" + deleted.deliveries()
-                    + " attempts=" + deleted.attempts() + " secrets=" + secrets + " workflow=" + context.workflowId());
+                    + " attempts=" + deleted.attempts() + " secrets=" + secrets + " rangeReplays=" + rangeReplays
+                    + " workflow=" + context.workflowId());
         }
-        boolean more = deleted.candidates() == settings.batchSize() || secrets == settings.batchSize();
+        boolean more = deleted.candidates() == settings.batchSize() || secrets == settings.batchSize()
+                || rangeReplays == settings.batchSize();
         return more ? StepResult.deferNow() : StepResult.completed(null);
     }
 }

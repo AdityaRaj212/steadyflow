@@ -78,6 +78,11 @@ steadyflow:
   # last requeue, is dead-lettered instead of deferred again (ADR 0024). Keep it well above circuit.open-cap.
   delivery:
     max-age: 24h
+  # Range replay (F-12, ADR 0029) runs in batches, one transaction each, with a pause between full batches. That
+  # caps how fast one range replay adds deliveries to the queue every tenant shares, at about batch-size per pause.
+  replay:
+    batch-size: 100
+    batch-pause: 1s
   # Retention (F-23, ADR 0016, ADR 0027): workers start one clean-up run per interval, which deletes finished
   # history older than its window, in batches. The same windows apply to the engine's and the webhook tables.
   # Once an event is deleted, its idempotency key can be used again and it can no longer be replayed.

@@ -291,6 +291,46 @@ class RetentionIT {
                 .param("id", endpoint).query(Long.class).single()).isEqualTo(1);
     }
 
+    @Test
+    void finishedRangeReplaysAreDeletedAfterTheirRunsWindowAndRunningOnesStay() {
+        String key = app.newTenant("retention-range");
+        UUID endpoint = app.newReceiverEndpoint(key, "range-" + UUID.randomUUID(), List.of("r.range"));
+        // Windows: completed 7d, dead-lettered 30d (the defaults), the same as the range replays' engine runs.
+        UUID completedLongAgo = rangeReplay(endpoint, "COMPLETED", "8 days");
+        UUID completedRecently = rangeReplay(endpoint, "COMPLETED", "6 days");
+        UUID failedWithinItsWindow = rangeReplay(endpoint, "FAILED", "8 days");
+        UUID failedLongAgo = rangeReplay(endpoint, "FAILED", "31 days");
+        UUID running = rangeReplay(endpoint, "RUNNING", null);
+        app.jdbc.sql("UPDATE webhook.range_replay SET created_at = now() - interval '60 days' WHERE id = :id")
+                .param("id", running).update();
+
+        WebhookTestApp.await("old finished range replays to be deleted", WAIT,
+                () -> !rangeReplayExists(completedLongAgo) && !rangeReplayExists(failedLongAgo));
+        assertThat(rangeReplayExists(completedRecently)).isTrue();
+        assertThat(rangeReplayExists(failedWithinItsWindow)).isTrue();
+        assertThat(rangeReplayExists(running)).as("RUNNING has no finished_at, however old").isTrue();
+    }
+
+    /** A range replay row in {@code state}, finished {@code finishedAgo} ago (null: not finished). */
+    private static UUID rangeReplay(UUID endpoint, String state, String finishedAgo) {
+        UUID id = UUID.randomUUID();
+        app.jdbc.sql("""
+                INSERT INTO webhook.range_replay (id, tenant_id, endpoint_id, idempotency_key, delivery_status,
+                                                  from_time, to_time, state, finished_at)
+                SELECT :id, tenant_id, id, :key, 'DEAD_LETTERED', now() - interval '1 day', now(), :state,
+                       now() - CAST(:ago AS interval)
+                FROM   webhook.endpoint WHERE id = :endpoint
+                """)
+                .param("id", id).param("key", "k-" + id).param("state", state)
+                .param("ago", finishedAgo, java.sql.Types.VARCHAR).param("endpoint", endpoint).update();
+        return id;
+    }
+
+    private static boolean rangeReplayExists(UUID id) {
+        return app.jdbc.sql("SELECT count(*) FROM webhook.range_replay WHERE id = :id").param("id", id)
+                .query(Long.class).single() == 1;
+    }
+
     private static String post(String key, String idempotencyKey, String type) {
         WebhookTestApp.Reply reply = app.postEvent(key, idempotencyKey, type, "{}");
         assertThat(reply.status()).as(reply.body()).isEqualTo(202);

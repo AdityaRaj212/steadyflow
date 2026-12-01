@@ -109,6 +109,25 @@ public class WebhookRetentionRepository {
                 .update();
     }
 
+    /**
+     * Deletes up to {@code settings.batchSize()} finished range replays (ADR 0029): COMPLETED ones after the
+     * completed window, FAILED ones after the dead-lettered window, the windows their engine runs are kept for.
+     * Nothing references a range replay, so it goes on its own. A RUNNING one has no {@code finished_at}.
+     */
+    public long deleteFinishedRangeReplays(RetentionSettings settings) {
+        return jdbc.sql("""
+                DELETE FROM webhook.range_replay
+                WHERE id IN (SELECT id FROM webhook.range_replay
+                             WHERE (state = 'COMPLETED' AND finished_at < now() - make_interval(secs => :completed))
+                             OR    (state = 'FAILED'    AND finished_at < now() - make_interval(secs => :deadLettered))
+                             LIMIT :limit)
+                """)
+                .param("completed", seconds(settings.completed()))
+                .param("deadLettered", seconds(settings.deadLettered()))
+                .param("limit", settings.batchSize())
+                .update();
+    }
+
     private static double seconds(Duration duration) {
         return duration.toNanos() / 1_000_000_000.0;
     }
