@@ -1,6 +1,6 @@
 # 0029. Range replay as a paced background workflow with a cursor
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-01
 
 ## Context

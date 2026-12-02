@@ -623,6 +623,8 @@ stateDiagram-v2
 
 **Known cost.** While a circuit is open, its deferred tasks are claimed, deferred and claimed again roughly once per open period. With a large backlog for one dead endpoint, that is wasted claim work. If load tests show this matters, the fix is to let the claim query skip tasks whose gate is closed: a generic "gate key" on tasks, which the engine can support without knowing what an endpoint is. Not built unless measured.
 
+> **Changed in Phase 3 (2026-12-01), [ADR 0030](adr/0030-spread-deliveries-held-by-an-open-circuit.md).** The M7 slow-endpoint load scenario measured the cost above, and it was larger than the claim work alone. Every delivery held by an open circuit was deferred to `open_until` plus `defer_jitter`, so they all came due within the same 5 s, at every probe and when the circuit closed. Their `run_at` was older than any new task's, so oldest-first claiming served them before healthy deliveries. Healthy endpoints' p95 was 1.73× its control value, against a target of 1.2×. A delivery held by an OPEN circuit is now deferred to a random time in `[open_until, open_until + the current open period]`, and `defer_jitter` is kept for the short waits while a probe is in flight. With that, the ratio was 0.98 in three runs. The churn remains, now spread out, and the gate key stays the next step if it ever matters. The cost is a slower recovery for the failing endpoint: its backlog comes back over up to one open period. The diagram in section 7 shows the Phase 1 rule.
+
 ### 6.4 Replay (F-12)
 
 - **Single delivery**: creates a new `delivery` row (`replay_of` = original) and a new delivery workflow keyed by the replay request. The event ID is unchanged.
@@ -638,6 +640,8 @@ stateDiagram-v2
 **Problem.** Tenant A sends a burst of 100,000 events. Tenant B sends one. With plain oldest-first claiming, B's event waits behind all of A's.
 
 **What the Must already gets for free.** Oldest-first ordering by `run_at` can't *starve* anyone. B's task has a fixed `run_at`, every new task has a later one, so B's task only moves forward and is eventually claimed. That satisfies S-9 (no indefinite blocking). It doesn't stop B from waiting a long time, which is what F-14 asks for.
+
+> **Measured in Phase 3 (2026-12-01), M7.** The k6 `noisy-tenant` scenario showed both halves of this. Every quiet tenant's event was delivered in every run. When one tenant sent 25× a quiet tenant's rate for 30 s, the quiet tenants' p95 rose from about 100 ms to 5.92 s (median of 3 runs), until the backlog cleared. The numbers are in the README under "Measured results".
 
 **Recommendation for F-14: claim per partition, round-robin.** Keep a small `partition` table (one row per `partition_key`, added when a workflow starts) with a `last_served_at` column. The claim query visits partitions in least-recently-served order and takes at most a few due tasks from each:
 
@@ -931,6 +935,8 @@ The detailed per-milestone test plan comes in Phase 2 (`docs/plan.md`). The laye
 > The fixed resource budget of Q-11 is the Docker VM (4 CPUs, 7.7 GiB), which every container shares; containers have no limits of their own. The three runs and what they show are in the README under "Measured results".
 >
 > Run 2 is kept, not rerun. For about 12 s the database served no client, and the run missed the ingest target. Dropping it would have reported only the good runs. Making the runs, I also found the test receiver was the hidden bottleneck: its `CopyOnWriteArrayList` copied the whole record list on every request, which is quadratic over a run. It now uses a `ConcurrentLinkedQueue`.
+
+> **Built in Phase 3 (2026-12-01), M7: the advanced scenarios.** `loadtest/scenarios.js` runs `noisy-tenant`, `slow-endpoint` and `many-tenants` through the same `run.sh`. Each run's control, test and after phases are compared within the run, not against the baseline, so drift between runs doesn't enter the ratio. A phase is recorded in the event type (`load.<phase>`), and an endpoint's group in its name, so `loadtest/scenarios.sql` can group latencies by both from database timestamps alone. The slow endpoint is the test receiver switched to hanging mid-run. The scenario's parameters came from short pilot runs, which are not reported. A 2-minute 25× burst was run and not reported, because it overloaded the harness: k6's connections through Colima's port forwarding were reset. The scenarios found the circuit breaker's herd (ADR 0030).
 
 ## 12. Technology choices and proposed dependencies
 

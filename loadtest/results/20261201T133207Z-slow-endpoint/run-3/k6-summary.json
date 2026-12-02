@@ -1,0 +1,88 @@
+{
+  "config": {
+    "scenario": "slow-endpoint",
+    "rate": 200,
+    "tenants": 10,
+    "durations": {
+      "warmup": "30s",
+      "control": "2m",
+      "test": "2m",
+      "after": "2m"
+    },
+    "noisy_multiple": null,
+    "idle_tenants": null,
+    "idle_rate": null,
+    "endpoints_per_tenant": 2
+  },
+  "streams": [
+    {
+      "name": "control_main",
+      "phase": "control",
+      "role": "main",
+      "rate": 200,
+      "tenants": 10,
+      "requests": 24001,
+      "failed_rate": 0,
+      "dropped_iterations": 0,
+      "ingest_ms": {
+        "min": 1.045,
+        "med": 1.53,
+        "p(90)": 3.781,
+        "p(95)": 4.876,
+        "p(99)": 8.939,
+        "max": 83.668
+      }
+    },
+    {
+      "name": "test_main",
+      "phase": "test",
+      "role": "main",
+      "rate": 200,
+      "tenants": 10,
+      "requests": 23979,
+      "failed_rate": 0,
+      "dropped_iterations": 22,
+      "ingest_ms": {
+        "min": 1.099,
+        "med": 1.596,
+        "p(90)": 4.7966000000000015,
+        "p(95)": 7.508699999999992,
+        "p(99)": 63.940459999999824,
+        "max": 486.069
+      }
+    },
+    {
+      "name": "after_main",
+      "phase": "after",
+      "role": "main",
+      "rate": 200,
+      "tenants": 10,
+      "requests": 24001,
+      "failed_rate": 0,
+      "dropped_iterations": 0,
+      "ingest_ms": {
+        "max": 115.212,
+        "min": 1.079,
+        "med": 1.561,
+        "p(90)": 3.927,
+        "p(95)": 5.113,
+        "p(99)": 18.209
+      }
+    }
+  ],
+  "vus_max": 124,
+  "thresholds": {
+    "http_reqs{scenario:control_main} count>0": true,
+    "http_req_duration{scenario:test_main} p(99)<100": true,
+    "dropped_iterations{scenario:test_main} count==0": false,
+    "http_req_failed{scenario:after_main} rate==0": true,
+    "http_req_duration{scenario:after_main} p(99)<100": true,
+    "http_reqs{scenario:test_main} count>0": true,
+    "http_req_duration{scenario:control_main} p(99)<100": true,
+    "http_req_failed{scenario:control_main} rate==0": true,
+    "http_req_failed{scenario:test_main} rate==0": true,
+    "dropped_iterations{scenario:control_main} count==0": true,
+    "dropped_iterations{scenario:after_main} count==0": true,
+    "http_reqs{scenario:after_main} count>0": true
+  }
+}

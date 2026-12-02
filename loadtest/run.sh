@@ -1,24 +1,31 @@
 #!/usr/bin/env bash
-# M6 load baseline (F-13-i): runs loadtest/baseline.js several times (default 3) and records each run's
-# numbers, with the median and spread, in loadtest/results/<UTC time>/summary.md.
+# Load tests: runs one scenario several times (default 3) and records each run's numbers, with the median and
+# spread, in loadtest/results/<UTC time>-<scenario>/summary.md. Scenarios:
+#   baseline       M6, F-13-i: loadtest/baseline.js, delivery latency from loadtest/results.sql
+#   noisy-tenant   M7, F-13-ii and S-9: loadtest/scenarios.js, latency by phase and group from scenarios.sql
+#   slow-endpoint  M7, F-13-ii: the same files
+#   many-tenants   M7, F-13-ii: the same files
+# scenarios.js describes the three M7 scenarios and their phases.
 #
 # Each run starts its own copy of the Compose stack (deploy/docker-compose.yml: PostgreSQL, 1 API and
 # 2 worker containers, the test receiver) as the Compose project "steadyflow-load", with a fresh database,
 # a generated database password and a generated operator key. It never reads deploy/.env and never touches
 # the "steadyflow" project. Per run:
 #   1. start the stack and wait until every container is healthy
-#   2. k6: WARMUP at RATE events/s (not reported), then DURATION at RATE events/s (reported)
+#   2. k6: baseline, WARMUP at RATE events/s (not reported), then DURATION at RATE events/s (reported);
+#      the others, WARMUP, then CONTROL, TEST and AFTER, as scenarios.js describes
 #   3. wait until every delivery has finished (DELIVERED or DEAD_LETTERED), at most DRAIN_TIMEOUT seconds
-#   4. measure delivery latency in the database (loadtest/results.sql)
+#   4. measure delivery latency in the database (results.sql or scenarios.sql)
 #   5. save the containers' logs, then remove the stack and its volume
 # While a run is going, every SAMPLE_EVERY seconds the queue (engine.task) and `docker stats` are sampled
 # into queue.csv and stats.csv. loadtest/watch.sh shows a live view in another terminal.
 #
 # Usage, from anywhere in the repository:
-#   loadtest/run.sh [runs]
-# Environment, defaults in brackets: RATE [200], DURATION [10m], WARMUP [30s], TENANTS [10],
-# DRAIN_TIMEOUT [600], SAMPLE_EVERY [5], KEEP_STACK [0] (1 leaves the last run's stack up for a look;
-# remove it later with: loadtest/run.sh down).
+#   loadtest/run.sh [scenario] [runs]     scenario defaults to baseline, so loadtest/run.sh 3 is the baseline
+# Environment, defaults in brackets: RATE [200], WARMUP [30s], TENANTS [10], DRAIN_TIMEOUT [600],
+# SAMPLE_EVERY [5], KEEP_STACK [0] (1 leaves the last run's stack up for a look; remove it later with:
+# loadtest/run.sh down). Baseline only: DURATION [10m]. The others: CONTROL, TEST and AFTER [2m each];
+# noisy-tenant: NOISY_MULTIPLE [10]; many-tenants: IDLE_TENANTS [990], IDLE_RATE [10].
 # Needs a Docker engine with Compose, k6, jq, curl, openssl and shasum.
 #
 # Numbers in the summary come from k6's summary and the SQL in results.sql; nothing is estimated. The
@@ -45,12 +52,37 @@ if [ "${1:-}" = down ]; then
   exit
 fi
 
-runs=${1:-3}
-case $runs in '' | *[!0-9]* | 0) echo "usage: $0 [runs], runs >= 1 | $0 down" >&2; exit 2 ;; esac
+usage="usage: $0 [baseline | noisy-tenant | slow-endpoint | many-tenants] [runs], runs >= 1 | $0 down"
+case ${1:-} in
+  baseline | noisy-tenant | slow-endpoint | many-tenants) scenario=$1; runs=${2:-3} ;;
+  *) scenario=baseline; runs=${1:-3} ;;
+esac
+case $runs in '' | *[!0-9]* | 0) echo "$usage" >&2; exit 2 ;; esac
 RATE=${RATE:-200}
 DURATION=${DURATION:-10m}
 WARMUP=${WARMUP:-30s}
 TENANTS=${TENANTS:-10}
+CONTROL=${CONTROL:-2m}
+TEST=${TEST:-2m}
+AFTER=${AFTER:-2m}
+NOISY_MULTIPLE=${NOISY_MULTIPLE:-10}
+IDLE_TENANTS=${IDLE_TENANTS:-990}
+IDLE_RATE=${IDLE_RATE:-10}
+phases="$WARMUP of warm-up (not reported), then control, test and after phases of $CONTROL, $TEST and $AFTER"
+case $scenario in
+  baseline)
+    script=loadtest/baseline.js; sql=loadtest/results.sql
+    load="$RATE events/s for $DURATION after $WARMUP of warm-up at the same rate, $TENANTS tenants round robin" ;;
+  noisy-tenant)
+    script=loadtest/scenarios.js; sql=loadtest/scenarios.sql
+    load="$phases. $TENANTS quiet tenants share $RATE events/s throughout. In the test phase one noisy tenant also sends $NOISY_MULTIPLE times one quiet tenant's rate, with its ingest limit raised for it" ;;
+  slow-endpoint)
+    script=loadtest/scenarios.js; sql=loadtest/scenarios.sql
+    load="$phases. $TENANTS tenants share $RATE events/s throughout. In the test phase one of the $(( TENANTS * 2 )) endpoints hangs on every request, longer than the request timeout; from the after phase on it answers" ;;
+  many-tenants)
+    script=loadtest/scenarios.js; sql=loadtest/scenarios.sql
+    load="$phases. $TENANTS busy and $IDLE_TENANTS idle tenants exist. Control and after: the busy tenants send $RATE events/s. Test: the same total, $IDLE_RATE events/s of it from the idle tenants in turn" ;;
+esac
 DRAIN_TIMEOUT=${DRAIN_TIMEOUT:-600}
 SAMPLE_EVERY=${SAMPLE_EVERY:-5}
 KEEP_STACK=${KEEP_STACK:-0}
@@ -77,7 +109,87 @@ psql_load() {
   docker exec -i "$project-postgres-1" psql -U steadyflow -d steadyflow -X -q -At -v ON_ERROR_STOP=1 "$@"
 }
 
-out="loadtest/results/$(date -u +%Y%m%dT%H%M%SZ)"
+# The ratios each M7 scenario is about, on accepted -> first attempt p95: [group, phase, over group, over phase,
+# target]. The targets are the requirements' (section 3). The noisy-tenant one applies only once F-14 is built.
+case $scenario in
+  noisy-tenant) ratios='[["quiet", "test", "quiet", "control", "at most 2, once F-14 is built (not yet)"],
+                         ["quiet", "after", "quiet", "control", ""], ["noisy", "test", "quiet", "control", ""]]' ;;
+  slow-endpoint) ratios='[["healthy", "test", "healthy", "control", "at most 1.2"],
+                          ["healthy", "after", "healthy", "control", ""]]' ;;
+  many-tenants) ratios='[["busy", "test", "busy", "control", ""], ["idle", "test", "busy", "control", ""],
+                         ["busy", "after", "busy", "control", ""]]' ;;
+  *) ratios='[]' ;;
+esac
+
+# The summary of an M7 scenario: each run by phase and group, then the median and spread over the runs.
+summarize_scenario() {
+  jq -s -r --argjson ratios "$ratios" '
+    def r1: if . == null then "-" else (. * 10 | round / 10 | tostring) end;
+    def r2: if . == null then "-" else (. * 100 | round / 100 | tostring) end;
+    def median: sort | if length == 0 then null elif length % 2 == 1 then .[length / 2 | floor]
+                       else (.[length / 2 - 1] + .[length / 2]) / 2 end;
+    def spread(f): map(select(. != null)) | if length == 0 then "-" else "\(median | f) (\(min | f) to \(max | f))" end;
+    def cell($p; $g): .delivery[] | select(.phase == $p and .group == $g);
+    def p95($p; $g): [cell($p; $g) | .first_attempt_ms.p95][0];
+    . as $runs
+    | ([$runs[].delivery[] | [.phase, .group]] | unique
+       | sort_by([(.[0] as $p | ["control", "test", "after"] | index($p)), .[1]])) as $keys
+    | ([$runs[].k6.streams[]? | .name] | unique
+       | sort_by([(split("_")[0] as $p | ["control", "test", "after"] | index($p)), .])) as $streams
+    | "",
+      "## Per run",
+      "",
+      "| Run | k6 exit | Drained | Drain after k6 (s) | Most due tasks in the queue | Oldest due task, worst sample (s) |",
+      "|---|---|---|---|---|---|",
+      ($runs | to_entries[] | .key as $i | .value
+        | "| \($i + 1) | \(.k6_exit) | \(.drained) | \(.drain_s) | \(.queue.max_due) | \(.queue.max_oldest_due_s) |"),
+      "",
+      "Delivery, by phase and endpoint group. Latency is accepted -> first attempt, in ms. Tail: seconds from the group'"'"'s last accepted event of the phase to its last first attempt.",
+      "",
+      "| Run | Phase | Group | Events | Deliveries | Delivered | Dead-lettered | Unfinished | More than 1 attempt | p50 | p95 | p99 | Max | Tail (s) |",
+      "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+      ($runs | to_entries[] | .key as $i | .value.delivery[]
+        | "| \($i + 1) | \(.phase) | \(.group) | \(.events) | \(.deliveries) | \(.delivered) | \(.dead_lettered) | \(.unfinished) | \(.with_more_than_one_attempt) | \(.first_attempt_ms.p50 | r1) | \(.first_attempt_ms.p95 | r1) | \(.first_attempt_ms.p99 | r1) | \(.first_attempt_ms.max | r1) | \(.tail_s | r1) |"),
+      "",
+      "Ingest, by k6 stream (`POST /v1/events` response time as seen from the host, in ms).",
+      "",
+      "| Run | Stream | Rate/s | Tenants | Requests | Failed rate | Dropped | p50 | p95 | p99 | Max |",
+      "|---|---|---|---|---|---|---|---|---|---|---|",
+      ($runs | to_entries[] | .key as $i | .value.k6.streams[]?
+        | "| \($i + 1) | \(.name) | \(.rate | r1) | \(.tenants) | \(.requests) | \(.failed_rate) | \(.dropped_iterations) | \(.ingest_ms.med | r1) | \(.ingest_ms["p(95)"] | r1) | \(.ingest_ms["p(99)"] | r1) | \(.ingest_ms.max | r1) |"),
+      "",
+      "## Over the runs: median (lowest to highest)",
+      "",
+      "| Phase | Group | First attempt p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Tail (s) | Unfinished, all runs |",
+      "|---|---|---|---|---|---|---|---|",
+      ($keys[] as [$p, $g]
+        | [$runs[] | cell($p; $g)] as $c
+        | "| \($p) | \($g) | \($c | map(.first_attempt_ms.p50) | spread(r1)) | \($c | map(.first_attempt_ms.p95) | spread(r1)) | \($c | map(.first_attempt_ms.p99) | spread(r1)) | \($c | map(.first_attempt_ms.max) | spread(r1)) | \($c | map(.tail_s) | spread(r1)) | \($c | map(.unfinished) | add) |"),
+      "",
+      "| Stream | Ingest p99 (ms) | Highest failed rate | Dropped, all runs |",
+      "|---|---|---|---|",
+      ($streams[] as $s
+        | [$runs[].k6.streams[]? | select(.name == $s)] as $c
+        | "| \($s) | \($c | map(.ingest_ms["p(99)"]) | spread(r1)) | \($c | map(.failed_rate) | max) | \($c | map(.dropped_iterations) | add) |"),
+      "",
+      (if ($ratios | length) == 0 then empty else
+        "Ratios of accepted -> first attempt p95.",
+        "",
+        "| Ratio | " + ([range(0; $runs | length)] | map("Run \(. + 1)") | join(" | ")) + " | Median | Spread | Target |",
+        "|---|" + ([range(0; $runs | length)] | map("---|") | join("")) + "---|---|---|",
+        ($ratios[] as [$g, $p, $og, $op, $target]
+          | [$runs[] | (p95($p; $g)) as $a | (p95($op; $og)) as $b
+             | if $a == null or $b == null or $b == 0 then null else $a / $b end] as $v
+          | "| \($g) \($p) / \($og) \($op) | " + ($v | map(r2) | join(" | ")) + " | \($v | map(select(. != null)) | median | r2) | "
+            + "\($v | map(select(. != null)) | if length == 0 then "-" else "\(min | r2) to \(max | r2)" end) | \($target) |")
+      end),
+      "",
+      "Delivery latency comes from database timestamps (loadtest/scenarios.sql), so only the database clock is used.",
+      "Phases run one after the other in the same stack, so they are compared within each run, not across runs."
+  ' "$out"/run-*/result.json >> "$summary"
+}
+
+out="loadtest/results/$(date -u +%Y%m%dT%H%M%SZ)-$scenario"
 mkdir -p "$out"
 summary="$out/summary.md"
 
@@ -94,7 +206,7 @@ others=$(docker ps --format '{{.Names}}' | grep -v "^$project-" | tr '\n' ' ' ||
 k6_version=$(k6 version | head -1)
 
 {
-  echo "# Load baseline: $runs runs"
+  echo "# Load scenario $scenario: $runs runs"
   echo
   echo "- Started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "- Commit: $commit, working tree $tree"
@@ -102,8 +214,8 @@ k6_version=$(k6 version | head -1)
   echo "- Docker engine: ${docker_vm:-unknown}. Other containers running at the start: ${others:-none}"
   echo "- k6: $k6_version, on the host, reaching the API through the engine's port forwarding"
   echo "- Stack: deploy/docker-compose.yml (PostgreSQL 18.7, 1 API and 2 worker containers, test receiver), application.yaml defaults, fresh database each run"
-  echo "- Load: $RATE events/s for $DURATION after $WARMUP of warm-up at the same rate, $TENANTS tenants round robin, 2 endpoints per event, about 1 KB payloads"
-  echo "- Script: \`loadtest/run.sh $runs\`"
+  echo "- Load: $load. 2 endpoints per tenant, both subscribed to every event, about 1 KB payloads"
+  echo "- Script: \`loadtest/run.sh $scenario $runs\`, k6 script \`$script\`, delivery SQL \`$sql\`"
 } > "$summary"
 
 echo "== building images (log: $out/build.log)"
@@ -150,8 +262,10 @@ for run in $(seq 1 "$runs"); do
 
   set +e
   OPERATOR_KEY=$operator_key API=http://127.0.0.1:$api_port RECEIVER=http://127.0.0.1:$receiver_port \
-    RATE=$RATE DURATION=$DURATION WARMUP=$WARMUP TENANTS=$TENANTS SUMMARY_FILE="$dir/k6-summary.json" \
-    k6 run --no-color loadtest/baseline.js 2>&1 | tee "$dir/k6.log"
+    SCENARIO=$scenario RATE=$RATE DURATION=$DURATION WARMUP=$WARMUP TENANTS=$TENANTS \
+    CONTROL=$CONTROL TEST=$TEST AFTER=$AFTER NOISY_MULTIPLE=$NOISY_MULTIPLE IDLE_TENANTS=$IDLE_TENANTS \
+    IDLE_RATE=$IDLE_RATE SUMMARY_FILE="$dir/k6-summary.json" \
+    k6 run --no-color "$script" 2>&1 | tee "$dir/k6.log"
   k6_exit=${PIPESTATUS[0]}
   set -e
   unset operator_key
@@ -169,7 +283,7 @@ for run in $(seq 1 "$runs"); do
   wait "$sampler" 2> /dev/null || true
   sampler=""
 
-  psql_load -f - < loadtest/results.sql > "$dir/delivery.json"
+  psql_load -f - < "$sql" > "$dir/delivery.json"
   max_due=$(awk -F, 'NR > 1 && $2 > m { m = $2 } END { print m + 0 }' "$dir/queue.csv")
   max_oldest=$(awk -F, 'NR > 1 && $5 > m { m = $5 } END { print m + 0 }' "$dir/queue.csv")
   if [ -s "$dir/k6-summary.json" ]; then k6_json="$dir/k6-summary.json"; else echo null > "$dir/k6-missing.json"; k6_json="$dir/k6-missing.json"; fi
@@ -189,8 +303,20 @@ for run in $(seq 1 "$runs"); do
   else
     compose_down > "$dir/down.log" 2>&1
   fi
-  jq -r '"   ingest p99 \(.k6.ingest_ms["p(99)"] // "-") ms, first attempt p95 \(.delivery.first_attempt_ms.p95 // "-") ms, drained \(.drained) in \(.drain_s) s"' "$dir/result.json"
+  if [ "$scenario" = baseline ]; then
+    jq -r '"   ingest p99 \(.k6.ingest_ms["p(99)"] // "-") ms, first attempt p95 \(.delivery.first_attempt_ms.p95 // "-") ms, drained \(.drained) in \(.drain_s) s"' "$dir/result.json"
+  else
+    jq -r '(.delivery[] | "   \(.phase) \(.group): first attempt p95 \(.first_attempt_ms.p95 // "-") ms, max \(.first_attempt_ms.max // "-") ms"),
+           "   drained \(.drained) in \(.drain_s) s"' "$dir/result.json"
+  fi
 done
+
+if [ "$scenario" != baseline ]; then
+  summarize_scenario
+  echo
+  cat "$summary"
+  exit
+fi
 
 # The summary: one row per run, then the median and the spread (lowest to highest) over the runs.
 jq -s -r --arg rate "$RATE" '

@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is in progress: delayed steps and replay of a single delivery are done, range replay is built and in review, and the advanced k6 scenarios are next.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is done too: delayed steps, single and range replay, and the advanced k6 scenarios, whose numbers are under [Measured results](#measured-results) as well. M8 (Could items) is next.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -24,7 +24,7 @@ What exists today:
   - delivery signed with the [Standard Webhooks](https://www.standardwebhooks.com/) scheme, and signing-secret rotation: older secrets stay valid for a grace period (default 24h, or 0 for a leaked secret) and every request carries one signature per active secret (ADR 0025);
   - a delivery log of every attempt, requeue of a dead-lettered delivery, and replay of a finished one (M7, ADR 0028): a new delivery of the same event, so the receiver gets the same `webhook-id` again;
   - range replay of an endpoint's dead-lettered (or delivered) deliveries in a time window (M7, ADR 0029), run in the background in batches of `replay.batch-size` (default 100) with `replay.batch-pause` (default 1s) between full batches. For each event it looks at the endpoint's latest delivery, so replaying the same window again doesn't send an event twice;
-  - a circuit breaker per endpoint, shared by all workers through PostgreSQL. After `circuit.failure-threshold` consecutive timeouts, connection errors, 5xx or 429 responses it holds that endpoint's deliveries back without spending attempts, then lets exactly one worker probe it, opening for twice as long after each failed probe (ADR 0012);
+  - a circuit breaker per endpoint, shared by all workers through PostgreSQL. After `circuit.failure-threshold` consecutive timeouts, connection errors, 5xx or 429 responses it holds that endpoint's deliveries back without spending attempts, then lets exactly one worker probe it, opening for twice as long after each failed probe (ADR 0012). Held deliveries come back at random times spread over the next open period, so they don't all come due at once (ADR 0030);
   - a bulkhead that caps in-flight requests per endpoint per worker, so a hanging endpoint can't take every worker slot before its circuit opens;
   - rate limits (ADR 0017), as token buckets: per tenant on ingest and, separately, on the rest of the tenant API, kept in PostgreSQL so they hold across API instances; and per client address on failed authentication, in memory, checked before any key is looked up. Limited requests get 429 with `Retry-After`. The operator can override a tenant's limits;
   - a maximum age for held deliveries: one held back by an open circuit or a full bulkhead for `delivery.max-age` (default 24h, counted from creation or the last requeue) is dead-lettered instead of deferred again, so it can be seen and requeued (ADR 0024);
@@ -57,7 +57,7 @@ Everything else under "Planned scope" is still to be built. This README is updat
 
 Security controls and their known limitations are listed under [Security](#security).
 
-**Known limitation (circuit breaker).** While an endpoint's circuit is open, each deferred delivery is claimed and deferred again about once per open period (at most `circuit.open-cap`), until it is delivered or reaches `delivery.max-age`. That is wasted claim work if one dead endpoint has a large backlog (ADR 0012, Consequences). A delivery dead-lettered for its age has no attempts in the delivery log, because no request was made; the reason is recorded on its engine step.
+**Known limitation (circuit breaker).** While an endpoint's circuit is open, each deferred delivery is claimed and deferred again about once per open period (at most `circuit.open-cap`), until it is delivered or reaches `delivery.max-age`. That is wasted claim work if one dead endpoint has a large backlog (ADR 0012, Consequences). Because held deliveries are spread over the open period, an endpoint that recovers gets its backlog over up to one open period, not at once, and newer deliveries can overtake older ones (ADR 0030). A delivery dead-lettered for its age has no attempts in the delivery log, because no request was made; the reason is recorded on its engine step.
 
 ## Goal
 
@@ -255,12 +255,53 @@ Ingest latency is k6's response time for `POST /v1/events`, as seen from the hos
 - **Delivery latency comes from polling, not from a lack of capacity.** This is an inference, not a measurement: the poll interval wasn't varied to test it. After a claim finds no work, a worker sleeps `worker.poll-interval-min` (100 ms) before claiming again. A wait of up to 100 ms fits a p50 of about 50 ms and a p95 of about 100 ms. It also fits the queue samples: the most due tasks ever seen was 38 to 40, which is about 100 ms of arrivals at 400 per second.
 - **Not measured:**
   - the highest rate the stack can sustain, since only 200 events/s was run;
-  - a slow endpoint or a noisy tenant (F-13-ii, M7);
+  - a slow endpoint or a noisy tenant (F-13-ii, measured below);
   - any other machine.
 
 The targets in the requirements are unchanged (see its change log).
 
-**Running it.** Run `loadtest/run.sh [runs]` from the repository. It needs Docker with Compose, k6, jq, curl, openssl and shasum. It starts the Compose project `steadyflow-load`, on ports 18080, 18081 and 19000, with a generated database password and operator key. It never reads `deploy/.env` or touches your own stack, and it removes its stack and volume afterwards. `RATE`, `DURATION`, `WARMUP` and `TENANTS` change the load.
+### Advanced scenarios (F-13-ii)
+
+`loadtest/run.sh <scenario> 3`, run on 2026-12-01 on the same machine and stack as the baseline. Each scenario's script summary is in its own directory under `loadtest/results/`, named below.
+
+- **Phases:** each run has 30 s of warm-up (not reported), then three phases back to back in the same stack: **control**, **test** (the disturbance) and **after**. Ratios compare phases within one run, so anything that makes a run's stack faster or slower affects both sides of the ratio.
+- **Load:** 10 tenants share 200 events/s in every phase, with 2 endpoints each and payloads of about 1 KB. Latency is accepted to first attempt, from database timestamps, as in the baseline.
+- **Code:** commit 82c0359 plus this milestone's uncommitted changes. The second slow-endpoint set includes ADR 0030.
+
+| Scenario | Test phase | Compared | Median (spread over 3 runs) | Target |
+|---|---|---|---|---|
+| `slow-endpoint`, before ADR 0030 (`20261201T133207Z-slow-endpoint`) | 1 of the 20 endpoints hangs past the request timeout for 2 minutes | healthy endpoints' p95, test / control | 1.73 (1.33 to 2.17) | at most 1.2: missed |
+| `slow-endpoint`, with ADR 0030 (`20261201T171036Z-slow-endpoint`) | the same | the same | 0.98 (0.98 to 0.98) | at most 1.2: met |
+| `noisy-tenant`, 10× (`20261201T135337Z-noisy-tenant`) | 1 more tenant sends 10× a quiet tenant's rate for 2 minutes | quiet tenants' p95, test / control | 1.24 (1.09 to 15) | at most 2, once F-14 is built (not yet) |
+| `noisy-tenant`, 25× (`20261201T165358Z-noisy-tenant`) | 25× for 30 s | the same | 59.5 (20.1 to 81.5) | the same |
+| `many-tenants` (`20261201T143603Z-many-tenants`) | 990 more tenants exist; idle ones send 10 of the 200 events/s, in turn | busy tenants' p95, test / control | 1.00 (1.00 to 1.01) | none set |
+
+**In every run of every scenario,** every accepted event was delivered, and none was dead-lettered or left unfinished.
+
+**What the runs show:**
+
+- **Before ADR 0030, the slow endpoint made a herd.** Healthy endpoints' p95 was 100.8 ms in control and 172.4 ms (133.7 to 219.1) during the hang. Each delivery held by the open circuit was deferred to the end of the open period plus up to 5 s of jitter, so all of them came due together, at every probe and when the circuit closed. Their `run_at` was older than any new delivery's, so oldest-first claiming served them first. ADR 0030 has the queue samples.
+- **With ADR 0030, the healthy endpoints didn't notice the hang.** Each held delivery now comes back at a random time over the next open period. Healthy p95 was 98.9 ms in control (95.6 to 99.9), 96.9 ms during the hang (94.0 to 98.1) and 98.9 ms after it (96.0 to 99.7). The most due tasks in any queue sample were 218, 43 and 40, against 295, 433 and 273 before.
+- **The cost of ADR 0030 falls on the failing endpoint.** After it recovers, its held deliveries go out over up to one open period:
+  - the queue drained 121 to 123 s after k6 stopped, against 10 to 13 s before;
+  - for deliveries to it created in the after phase, p95 rose from 117.9 s to 200.9 s.
+
+  In both versions its circuit was still open when it began answering again, so those deliveries also waited for the next probe.
+- **The noisy tenant shows S-9 as designed.** Tenant fairness (F-14) isn't built, and claiming is oldest first. So quiet tenants wait behind the noisy tenant's backlog: nobody starves, but the wait can be long.
+  - **At 10×,** the stack kept up in runs 1 and 3, with ratios of 1.09 and 1.24. Run 2 stalled: ingest took up to 5 s even in the control phase, and the quiet tenants' test p95 was 1.54 s. The stall began 41 s before PostgreSQL's next checkpoint, so the checkpoint doesn't explain it. Its cause isn't known, and the run is kept.
+  - **At 25× for 30 s,** the quiet tenants' p95 was 5.92 s (4.78 to 8.32), against 102.1 ms in control. The backlog cleared 5 to 8.5 s after the burst ended.
+  - **After the 25× burst,** the after phase's p50 was back to 50.5 ms at once. Its p95 was 2.42 s (1.05 to 4.91), because events in its first seconds were still queued behind the backlog.
+  - **Run 3 of the 25× set stalled in its control phase,** at about 17:07:42 UTC, before any noisy traffic. For a few seconds the API couldn't get database connections, 29 requests got 503, and k6 dropped 1,117 iterations. That is why the control p95 spread reaches 237.3 ms. The cause isn't known.
+- **The 25× scenario with a 2-minute burst isn't reported.** It overloaded the test harness as well as the stack. k6 logged thousands of connection resets from Colima's port forwarding, and up to 52% of a phase's requests failed. The ratios then measured the harness as much as the stack. Its results are kept in `loadtest/results/20261201T141445Z-noisy-tenant/`.
+- **A thousand tenants made no difference at this rate.** Busy tenants' p95 was 99.7, 99.3 and 97.9 ms in the three phases, and idle tenants' p95 was 98.2 ms. That is expected for now: the claim query doesn't look at tenants. It matters once F-14 adds per-tenant claiming.
+- **Not measured:**
+  - an outage longer than 2 minutes, where the herd ADR 0030 removes would have been larger;
+  - tenant fairness, which isn't built;
+  - any other machine.
+
+### Running the load tests
+
+**Running it.** Run `loadtest/run.sh [scenario] [runs]` from the repository. The scenario is `baseline` (the default, so `loadtest/run.sh 3` is the baseline run above), `noisy-tenant`, `slow-endpoint` or `many-tenants`. It needs Docker with Compose, k6, jq, curl, openssl and shasum. It starts the Compose project `steadyflow-load`, on ports 18080, 18081 and 19000, with a generated database password and operator key. It never reads `deploy/.env` or touches your own stack, and it removes its stack and volume afterwards. `RATE`, `WARMUP` and `TENANTS` change the load of every scenario, and `DURATION` the baseline's. The M7 scenarios also take `CONTROL`, `TEST` and `AFTER` (each phase's length), `NOISY_MULTIPLE`, `IDLE_TENANTS` and `IDLE_RATE`; `loadtest/scenarios.js` describes them.
 
 To watch a run from a second terminal, use `loadtest/watch.sh`. Every 2 s it shows, from the database:
 - the rate of accepted events and started attempts;
@@ -318,13 +359,14 @@ Known limitations:
   - [x] M4: protection and security
   - [x] M5: chaos suite and metrics
   - [x] M6: retention and load baseline
-  - [ ] M7 to M8: see [docs/plan.md](docs/plan.md)
+  - [x] M7: Should items (delayed steps, replay, advanced load scenarios)
+  - [ ] M8: Could items, see [docs/plan.md](docs/plan.md)
 
 ## Documentation
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0028 accepted, 0029 proposed)
+- [Architecture decision records](docs/adr/) (0002 to 0030 accepted)
 - [Build plan](docs/plan.md)
 - [Learning notes](docs/learning-notes.md)
 
