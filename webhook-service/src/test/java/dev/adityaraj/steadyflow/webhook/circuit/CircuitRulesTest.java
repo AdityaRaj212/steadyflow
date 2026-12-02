@@ -7,8 +7,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.SplittableRandom;
+import java.util.random.RandomGenerator;
+import java.util.stream.IntStream;
 
 import dev.adityaraj.steadyflow.webhook.circuit.CircuitRules.Circuit;
 import dev.adityaraj.steadyflow.webhook.circuit.CircuitRules.Gate;
@@ -30,32 +34,64 @@ class CircuitRulesTest {
 
         @Test
         void anEndpointWithNoCircuitRowOrAClosedOneIsCalled() {
-            assertThat(CircuitRules.gate(Optional.empty(), NOW)).isEqualTo(new Gate.Proceed());
-            assertThat(CircuitRules.gate(Optional.of(closed(2)), NOW)).isEqualTo(new Gate.Proceed());
+            assertThat(CircuitRules.gate(Optional.empty(), NOW, SETTINGS)).isEqualTo(new Gate.Proceed());
+            assertThat(CircuitRules.gate(Optional.of(closed(2)), NOW, SETTINGS)).isEqualTo(new Gate.Proceed());
         }
 
         @Test
-        void anOpenCircuitWaitsUntilItsOpenPeriodEnds() {
+        void anOpenCircuitHoldsADeliveryUntilARandomTimeInTheOpenPeriodAfterItEnds() {
+            // ADR 0030: held deliveries are spread over the next open period, so they don't come due together.
             Instant until = NOW.plusSeconds(20);
-            assertThat(CircuitRules.gate(Optional.of(new Circuit(OPEN, 0, 1, until, 4)), NOW)).isEqualTo(new Gate.Wait(until));
+            assertThat(CircuitRules.gate(Optional.of(new Circuit(OPEN, 0, 1, until, 4)), NOW, SETTINGS))
+                    .isEqualTo(new Gate.Wait(until, Duration.ofSeconds(30)));
+        }
+
+        @ParameterizedTest(name = "opened {0} times: spread over {1}s")
+        @CsvSource({"1, 30", "2, 60", "3, 120", "4, 240", "9, 240"})
+        void theSpreadIsTheCurrentOpenPeriodWhichDoublesWithEachFailedProbe(int openings, long seconds) {
+            Instant until = NOW.plusSeconds(20);
+            assertThat(CircuitRules.gate(Optional.of(new Circuit(OPEN, 0, openings, until, 4)), NOW, SETTINGS))
+                    .isEqualTo(new Gate.Wait(until, Duration.ofSeconds(seconds)));
         }
 
         @Test
         void anOpenCircuitWhosePeriodHasEndedIsDueAProbe() {
-            assertThat(CircuitRules.gate(Optional.of(new Circuit(OPEN, 0, 1, NOW, 4)), NOW)).isEqualTo(new Gate.ProbeDue());
+            assertThat(CircuitRules.gate(Optional.of(new Circuit(OPEN, 0, 1, NOW, 4)), NOW, SETTINGS)).isEqualTo(new Gate.ProbeDue());
         }
 
         @Test
         void whileAProbeIsInFlightOthersWaitBriefly() {
             Circuit probing = new Circuit(HALF_OPEN, 0, 1, NOW.plusSeconds(25), 5);
-            assertThat(CircuitRules.gate(Optional.of(probing), NOW)).isEqualTo(new Gate.Wait(NOW));
+            assertThat(CircuitRules.gate(Optional.of(probing), NOW, SETTINGS))
+                    .isEqualTo(new Gate.Wait(NOW, SETTINGS.deferJitter()));
         }
 
         @Test
         void aProbeWhoseClaimLapsedCanBeTakenOver() {
             // The probing worker died: its claim (open_until) has passed, so another worker may probe.
             Circuit abandoned = new Circuit(HALF_OPEN, 0, 1, NOW.minusSeconds(1), 5);
-            assertThat(CircuitRules.gate(Optional.of(abandoned), NOW)).isEqualTo(new Gate.ProbeDue());
+            assertThat(CircuitRules.gate(Optional.of(abandoned), NOW, SETTINGS)).isEqualTo(new Gate.ProbeDue());
+        }
+    }
+
+    @Nested
+    class WhenAHeldDeliveryComesBack {
+
+        private final Gate.Wait wait = new Gate.Wait(NOW, Duration.ofSeconds(30));
+
+        @Test
+        void itIsAtARandomTimeWithinTheWindowSpreadAcrossAllOfIt() {
+            RandomGenerator random = new SplittableRandom(42);
+            List<Instant> times = IntStream.range(0, 1_000).mapToObj(i -> wait.pick(random)).toList();
+
+            assertThat(times).allSatisfy(t -> assertThat(t).isBetween(NOW, NOW.plusSeconds(30)));
+            assertThat(times).as("some in the window's first quarter").anyMatch(t -> t.isBefore(NOW.plusMillis(7_500)));
+            assertThat(times).as("some in its last quarter").anyMatch(t -> t.isAfter(NOW.plusMillis(22_500)));
+        }
+
+        @Test
+        void aZeroSpreadIsTheStartOfTheWindow() {
+            assertThat(new Gate.Wait(NOW, Duration.ZERO).pick(new SplittableRandom(42))).isEqualTo(NOW);
         }
     }
 

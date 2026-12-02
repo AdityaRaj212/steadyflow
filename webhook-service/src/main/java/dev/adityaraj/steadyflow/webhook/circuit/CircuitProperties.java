@@ -13,8 +13,9 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param openBase         how long the circuit stays open the first time; it doubles on each failed probe
  * @param openCap          the longest the circuit stays open
  * @param probeLease       how long one worker's probe claim lasts before another worker may probe instead
- * @param deferJitter      deliveries held back by the circuit wait a random extra time up to this, so they
- *                         don't all come back at the same instant
+ * @param deferJitter      while a probe is in flight, deliveries held back wait a random time up to this, so
+ *                         they don't all come back at the same instant. Deliveries held by an OPEN circuit are
+ *                         spread over the next open period instead (ADR 0030).
  */
 @ConfigurationProperties("steadyflow.circuit")
 public record CircuitProperties(

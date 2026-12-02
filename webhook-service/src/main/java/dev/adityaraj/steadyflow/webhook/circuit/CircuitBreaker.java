@@ -1,6 +1,5 @@
 package dev.adityaraj.steadyflow.webhook.circuit;
 
-import java.time.Duration;
 import java.time.Instant;
 import java.util.OptionalLong;
 import java.util.UUID;
@@ -67,14 +66,15 @@ public class CircuitBreaker {
         CircuitRepository.Read read = circuits.find(endpointId);
         boolean healthy = read.circuit().map(c -> c.state() == CircuitRules.State.CLOSED && c.consecutiveFailures() == 0)
                 .orElse(true);
-        return switch (CircuitRules.gate(read.circuit(), read.now())) {
+        return switch (CircuitRules.gate(read.circuit(), read.now(), settings)) {
             case Gate.Proceed proceed -> new Permission.Call(OptionalLong.empty(), healthy);
-            case Gate.Wait wait -> new Permission.Defer(wait.until().plus(jitter()),
+            case Gate.Wait wait -> new Permission.Defer(wait.pick(random),
                     "circuit " + read.circuit().orElseThrow().state());
             case Gate.ProbeDue due -> {
                 OptionalLong token = circuits.claimProbe(endpointId, settings.probeLease());
                 if (token.isEmpty()) {
-                    yield new Permission.Defer(read.now().plus(jitter()), "another worker is probing");
+                    yield new Permission.Defer(new Gate.Wait(read.now(), settings.deferJitter()).pick(random),
+                            "another worker is probing");
                 }
                 log.info("circuit HALF_OPEN, this delivery is the probe: probe=" + token.getAsLong() + " " + ids);
                 if (read.circuit().orElseThrow().state() == State.OPEN) {
@@ -128,10 +128,5 @@ public class CircuitBreaker {
     private Counter transitions(State from, State to) {
         return Counter.builder(TRANSITIONS).tag("from", from.name()).tag("to", to.name())
                 .description("Circuit state changes, counted once committed").register(registry);
-    }
-
-    private Duration jitter() {
-        long nanos = settings.deferJitter().toNanos();
-        return nanos == 0 ? Duration.ZERO : Duration.ofNanos(random.nextLong(nanos + 1));
     }
 }

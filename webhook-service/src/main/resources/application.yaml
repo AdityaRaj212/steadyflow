@@ -69,7 +69,8 @@ steadyflow:
     open-base: 30s               # first open period; doubles after each failed probe
     open-cap: 10m                # longest open period
     probe-lease: 30s             # a probe claim lapses after this, in case its worker died
-    defer-jitter: 5s             # deliveries held by an open circuit come back up to this much later, at random
+    defer-jitter: 5s             # while a probe is in flight, held deliveries come back up to this much later, at random;
+                                 # those held by an open circuit are spread over the next open period (ADR 0030)
   # In-flight requests per endpoint per worker; extra deliveries are deferred, not counted (ADR 0012).
   bulkhead:
     per-endpoint: 8

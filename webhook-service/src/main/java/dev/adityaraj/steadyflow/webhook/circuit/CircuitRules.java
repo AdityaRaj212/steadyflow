@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.random.RandomGenerator;
 
 /**
  * The circuit breaker's state machine (ADR 0012) as pure functions, so every transition is unit-tested.
@@ -35,24 +36,37 @@ public final class CircuitRules {
         record ProbeDue() implements Gate {
         }
 
-        /** Don't call it. Defer the delivery to {@code until} (plus jitter, added by the caller). */
-        record Wait(Instant until) implements Gate {
+        /**
+         * Don't call it. Defer the delivery to a random time in {@code [from, from + spread]}, so the deliveries
+         * held back together don't all come due together (ADR 0030).
+         */
+        record Wait(Instant from, Duration spread) implements Gate {
+
+            public Instant pick(RandomGenerator random) {
+                long nanos = spread.toNanos();
+                return nanos == 0 ? from : from.plusNanos(random.nextLong(nanos + 1));
+            }
         }
     }
 
     private CircuitRules() {
     }
 
-    public static Gate gate(Optional<Circuit> row, Instant now) {
+    public static Gate gate(Optional<Circuit> row, Instant now, CircuitProperties settings) {
         if (row.isEmpty() || row.get().state() == State.CLOSED) {
             return new Gate.Proceed();
         }
         Circuit circuit = row.get();
-        if (circuit.openUntil().isAfter(now)) {
-            // OPEN: wait out the open period. HALF_OPEN: a probe is in flight, so check back shortly.
-            return new Gate.Wait(circuit.state() == State.OPEN ? circuit.openUntil() : now);
+        if (!circuit.openUntil().isAfter(now)) {
+            return new Gate.ProbeDue();
         }
-        return new Gate.ProbeDue();
+        if (circuit.state() == State.HALF_OPEN) {
+            // A probe is in flight: check back shortly.
+            return new Gate.Wait(now, settings.deferJitter());
+        }
+        // OPEN: wait out the open period, then spread over the next one (ADR 0030). The current period is the
+        // one the latest opening set: openings counts that opening, so the periods before it are openings - 1.
+        return new Gate.Wait(circuit.openUntil(), openPeriod(Math.max(0, circuit.openings() - 1), settings));
     }
 
     /**
