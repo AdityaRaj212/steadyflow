@@ -1,0 +1,960 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- A scripted, step-by-step model of steadyflow's documented behaviour. It does not run or connect to the system. -->
+<title>Inside steadyflow</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: narration on the left, the system's live state on the right (workers, PostgreSQL, outside world),
+   stacked to one column on narrow screens. Rows look like database rows; colour encodes task state. */
+:root {
+  --bg: #eef2f6;
+  --panel: #ffffff;
+  --panel-2: #f6f8fb;
+  --ink: #142030;
+  --muted: #586779;
+  --line: #d3dce6;
+  --accent: #2456c9;
+  --accent-soft: #e3ebfb;
+  --lease: #a86a12;
+  --lease-soft: #fbefd9;
+  --ok: #2b7a4b;
+  --ok-soft: #e0f2e7;
+  --bad: #b83232;
+  --bad-soft: #f9e1e1;
+  --wait: #5d6b7c;
+  --wait-soft: #e7ebf0;
+  --undo: #6a43b8;
+  --undo-soft: #ece5f8;
+  --flash: #fff1b8;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e141b; --panel: #151d26; --panel-2: #1a2430; --ink: #e2e9f0; --muted: #94a3b4; --line: #2a3644;
+    --accent: #84a8ff; --accent-soft: #1e2c4a; --lease: #e6ad4f; --lease-soft: #3a2c12; --ok: #63c48c;
+    --ok-soft: #173325; --bad: #f08080; --bad-soft: #3d1c1c; --wait: #a3b0bf; --wait-soft: #243040;
+    --undo: #b49bff; --undo-soft: #2c2347; --flash: #4a4210; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e141b; --panel: #151d26; --panel-2: #1a2430; --ink: #e2e9f0; --muted: #94a3b4; --line: #2a3644;
+  --accent: #84a8ff; --accent-soft: #1e2c4a; --lease: #e6ad4f; --lease-soft: #3a2c12; --ok: #63c48c;
+  --ok-soft: #173325; --bad: #f08080; --bad-soft: #3d1c1c; --wait: #a3b0bf; --wait-soft: #243040;
+  --undo: #b49bff; --undo-soft: #2c2347; --flash: #4a4210; color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 15px; line-height: 1.55;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 28px 48px;
+}
+.wrap { max-width: 1280px; margin: 0 auto; display: grid; gap: 20px; }
+code, .mono { font-family: var(--mono); font-size: 0.86em; }
+h1, h2, h3 { text-wrap: balance; margin: 0; }
+
+header.top { display: grid; gap: 8px; max-width: 76ch; }
+header.top h1 { font-size: clamp(1.7rem, 3.4vw, 2.3rem); font-weight: 700; letter-spacing: -0.02em; }
+header.top p { margin: 0; color: var(--muted); }
+header.top .note { font-size: 0.86rem; }
+
+nav.tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+nav.tabs button {
+  font: inherit; font-size: 0.9rem; border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  padding: 7px 12px; border-radius: 6px; cursor: pointer; display: grid; text-align: left; gap: 0;
+}
+nav.tabs button small { color: var(--muted); font-size: 0.76rem; }
+nav.tabs button[aria-selected="true"] { border-color: var(--accent); background: var(--accent-soft); }
+nav.tabs button:focus-visible, .controls button:focus-visible, .dots button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.stage { display: grid; grid-template-columns: minmax(0, 380px) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 900px) { .stage { grid-template-columns: minmax(0, 1fr); } }
+
+.narration {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px;
+  display: grid; gap: 14px; position: sticky; top: calc(env(safe-area-inset-top, 0px) + 12px);
+}
+@media (max-width: 900px) { .narration { position: static; } }
+.eyebrow { font-size: 0.74rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+.narration h2 { font-size: 1.22rem; font-weight: 600; letter-spacing: -0.01em; }
+.narration .text { display: grid; gap: 8px; }
+.narration .text p { margin: 0; }
+pre.sql {
+  margin: 0; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px;
+  font-family: var(--mono); font-size: 0.78rem; line-height: 1.5; overflow-x: auto; white-space: pre;
+}
+pre.sql .c { color: var(--muted); }
+.refs { display: flex; flex-wrap: wrap; gap: 6px; }
+.refs span { font-family: var(--mono); font-size: 0.74rem; border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; color: var(--muted); background: var(--panel-2); }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.controls button {
+  font: inherit; font-size: 0.9rem; padding: 7px 14px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+}
+.controls button.primary { background: var(--accent); border-color: var(--accent); color: var(--panel); font-weight: 600; }
+.controls button:disabled { opacity: 0.45; cursor: default; }
+.controls .count { margin-left: auto; color: var(--muted); font-size: 0.84rem; font-variant-numeric: tabular-nums; }
+.dots { display: flex; flex-wrap: wrap; gap: 5px; }
+.dots button { width: 22px; height: 6px; border-radius: 3px; border: 0; padding: 0; background: var(--line); cursor: pointer; }
+.dots button[aria-current="step"] { background: var(--accent); }
+.hint { font-size: 0.78rem; color: var(--muted); margin: 0; }
+
+.system { display: grid; gap: 14px; min-width: 0; }
+.block { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; display: grid; gap: 10px; min-width: 0; }
+.block-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.block-head h3 { font-size: 0.95rem; font-weight: 600; }
+.block-head .sub { color: var(--muted); font-size: 0.8rem; }
+.clock { font-family: var(--mono); font-size: 0.84rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.clock b { color: var(--ink); font-weight: 600; }
+.flow { text-align: center; color: var(--muted); font-size: 0.78rem; letter-spacing: 0.04em; }
+
+.workers { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.worker { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; display: grid; gap: 4px; background: var(--panel-2); min-width: 0; }
+.worker .row1 { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.worker .name { font-family: var(--mono); font-weight: 600; }
+.worker .note { font-size: 0.82rem; color: var(--muted); }
+.worker.dead { opacity: 0.6; }
+.worker.dead .name { text-decoration: line-through; }
+
+.pill { display: inline-block; font-family: var(--mono); font-size: 0.72rem; font-weight: 600; padding: 1px 7px; border-radius: 999px; white-space: nowrap; border: 1px solid transparent; }
+.p-due { color: var(--accent); background: var(--accent-soft); }
+.p-leased { color: var(--lease); background: var(--lease-soft); }
+.p-waiting, .p-idle { color: var(--wait); background: var(--wait-soft); }
+.p-ok { color: var(--ok); background: var(--ok-soft); }
+.p-bad { color: var(--bad); background: var(--bad-soft); }
+.p-undo { color: var(--undo); background: var(--undo-soft); }
+.p-ghost { color: var(--muted); background: transparent; border-color: var(--line); }
+
+.db { display: grid; gap: 14px; }
+.tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+caption { text-align: left; font-family: var(--mono); font-size: 0.76rem; font-weight: 600; padding: 7px 10px; color: var(--muted); background: var(--panel-2); border-bottom: 1px solid var(--line); caption-side: top; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { font-weight: 500; color: var(--muted); font-size: 0.74rem; }
+td { font-family: var(--mono); }
+tr:last-child td { border-bottom: 0; }
+td.empty { color: var(--muted); font-family: var(--sans); font-style: italic; white-space: normal; }
+tr.deleted td { text-decoration: line-through; color: var(--muted); }
+tr.deleted td .pill { text-decoration: none; }
+.changed { animation: flash 1.6s ease-out; }
+@keyframes flash { 0% { background: var(--flash); } 100% { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .changed { animation: none; background: var(--flash); } }
+.steps { display: flex; flex-wrap: wrap; gap: 4px; }
+
+.log { display: grid; gap: 6px; }
+.log .entry { display: grid; grid-template-columns: 7.2em minmax(0, 1fr) auto; gap: 10px; align-items: baseline; font-size: 0.82rem; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); }
+.log .entry .who { font-family: var(--mono); font-weight: 600; font-size: 0.78rem; }
+.log .entry .what { min-width: 0; overflow-wrap: anywhere; }
+.log .empty { color: var(--muted); font-style: italic; font-size: 0.84rem; }
+
+.slots { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 4px; }
+.slot { border: 1px solid var(--line); border-radius: 4px; padding: 8px 2px; text-align: center; font-family: var(--mono); font-size: 0.72rem; font-weight: 600; min-width: 0; overflow: hidden; }
+.t-noisy { background: var(--bad-soft); color: var(--bad); }
+.t-q1 { background: var(--accent-soft); color: var(--accent); }
+.t-q2 { background: var(--ok-soft); color: var(--ok); }
+.t-q3 { background: var(--undo-soft); color: var(--undo); }
+.t-free { background: var(--panel-2); color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.78rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+footer { color: var(--muted); font-size: 0.82rem; max-width: 80ch; display: grid; gap: 6px; }
+footer p { margin: 0; }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header class="top">
+    <div class="eyebrow">steadyflow · durable workflows on PostgreSQL</div>
+    <h1>Inside steadyflow</h1>
+    <p>A webhook looks like one HTTP call. Making it survive crashed workers, frozen workers, failing receivers and noisy tenants is the whole project. Pick a scenario and step through it: each step shows the rows in the database, what each worker is doing, and what reached the outside world.</p>
+    <p class="note">This page is a scripted model of the documented behaviour, with the real table names, defaults and SQL (abridged). It doesn't run the system. Changed values flash.</p>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Scenarios" id="tabs"></nav>
+
+  <div class="stage">
+    <section class="narration" aria-live="polite">
+      <div class="eyebrow" id="n-eyebrow"></div>
+      <h2 id="n-title"></h2>
+      <div class="text" id="n-text"></div>
+      <pre class="sql" id="n-sql" hidden></pre>
+      <div class="refs" id="n-refs"></div>
+      <div class="controls">
+        <button type="button" id="b-prev">Back</button>
+        <button type="button" id="b-next" class="primary">Next</button>
+        <button type="button" id="b-play">Play</button>
+        <span class="count" id="n-count"></span>
+      </div>
+      <div class="dots" id="n-dots" aria-label="Steps"></div>
+      <p class="hint">Keyboard: left and right arrows.</p>
+    </section>
+
+    <section class="system" id="system" aria-label="System state"></section>
+  </div>
+
+  <footer>
+    <p>Defaults shown are <code>application.yaml</code>'s: a 30 s lease, 8 attempts with backoff from 1 s up to 5 min, a circuit that opens after 5 consecutive failures for 30 s, doubling to at most 10 min. IDs, times and random delays in the scenarios are examples.</p>
+    <p>Every claim here has a test behind it: <code>ReliabilityIT</code>, <code>WorkflowEngineIT</code>, <code>SagaIT</code>, <code>FairClaimIT</code>, <code>CircuitBreakerIT</code> and the chaos suite (S-1, S-2, S-5 and others), which kills and freezes real containers and then checks the invariants.</p>
+  </footer>
+</div>
+
+<script>
+(() => {
+  // ---------- small helpers used by the scenario scripts ----------
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const task = (s, id) => s.tasks.find((t) => t.id === id);
+  const worker = (s, id) => s.workers.find((w) => w.id === id);
+  const run = (s, id) => s.runs.find((r) => r.id === id);
+  const say = (s, who, what, tone) => s.log.push({ who, what, tone: tone || "" });
+  const W = (id, st, note) => ({ id, st, note });
+
+  const idleWorkers = () => [W("W1", "idle", "polling for due rows"), W("W2", "idle", "polling for due rows")];
+
+  // ---------- scenarios ----------
+  // Each step's f(s) changes a copy of the previous step's state. Rows marked "deleted" are shown struck
+  // through for one step, then dropped.
+  const SCENARIOS = [
+    {
+      id: "happy", name: "Happy path", sub: "one event, delivered",
+      init: {
+        clock: "12:00:00.0", workers: idleWorkers(), tasks: [], runs: [], attempts: [],
+        log: [],
+      },
+      steps: [
+        {
+          t: "Everything waiting to happen is a row",
+          d: ["steadyflow has no message broker and no in-memory queue. Every piece of pending work, whether a step to run, a retry, a timer or an undo, is a row in one PostgreSQL table, <code>engine.task</code>.",
+              "A worker is a loop that asks that table for due rows. When it finds none it waits, from 100 ms up to 2 s while idle."],
+          refs: ["design.md §2", "ADR 0004", "engine.task"],
+          f: () => {},
+        },
+        {
+          t: "An event arrives, and one transaction stores all of it",
+          d: ["A tenant posts <code>invoice.paid</code>. In a single transaction the API stores the event, one delivery per subscribed endpoint, a workflow run for that delivery, and the run's first task, due now.",
+              "Only after <code>COMMIT</code> does it answer 202. If PostgreSQL is down it answers 503, never 202, so an acknowledged event is always stored. The task row is the outbox: nothing has to be published anywhere else."],
+          sql: "BEGIN;\nINSERT INTO webhook.event ...;\nINSERT INTO webhook.delivery     (status = 'PENDING') ...;\nINSERT INTO engine.workflow_run  (status = 'RUNNING') ...;\nINSERT INTO engine.task          (run_at = now()) ...;\nCOMMIT;   <span class=\"c\">-- only now: 202 Accepted</span>",
+          refs: ["ADR 0009", "IngestService", "POST /v1/events"],
+          f: (s) => {
+            s.tasks.push({ id: 41, run: "r1", step: "0 deliver", runAt: "12:00:00.0", st: "due", owner: "", token: 0, attempt: 0 });
+            s.runs.push({ id: "r1", type: "webhook.delivery", status: "RUNNING", steps: [["deliver", "PENDING"]], delivery: "PENDING" });
+            say(s, "client", "POST /v1/events · invoice.paid · Idempotency-Key k-1", "202 Accepted");
+          },
+        },
+        {
+          t: "A worker claims the row with a lease",
+          d: ["W1 claims due rows with <code>FOR UPDATE SKIP LOCKED</code>. In the same statement it takes the lease: it becomes the owner, the fencing token goes from 0 to 1, and <code>run_at</code> moves 30 s ahead.",
+              "So <code>run_at</code> now means \"lease expires at\". W2 ran the same query at the same moment and skipped the locked row instead of waiting for it. That's how many workers share one table without a coordinator."],
+          sql: "UPDATE engine.task t\nSET    lease_token = t.lease_token + 1,\n       lease_owner = 'W1',\n       run_at      = now() + interval '30 s',\n       attempt     = t.attempt + 1\nFROM  (SELECT id FROM engine.task\n       WHERE  run_at <= now()\n       ORDER  BY run_at LIMIT :free_slots\n       FOR UPDATE SKIP LOCKED) due\nWHERE  t.id = due.id\nRETURNING ...;   <span class=\"c\">-- since M8 a fair pass runs first</span>",
+          refs: ["ADR 0004", "TaskRepository.claim", "FairClaimer"],
+          f: (s) => {
+            s.clock = "12:00:00.1";
+            Object.assign(task(s, 41), { st: "leased", owner: "W1", token: 1, attempt: 1, runAt: "12:00:30.1" });
+            Object.assign(worker(s, "W1"), { st: "running", note: "holds task 41, token 1" });
+            worker(s, "W2").note = "skipped the locked row";
+          },
+        },
+        {
+          t: "Record the attempt, then call out with no transaction open",
+          d: ["A short transaction records that attempt 1 started: a row in <code>engine.step_attempt</code> and one in the tenant's delivery log. It commits before any network call.",
+              "Then W1 signs the payload (Standard Webhooks, HMAC-SHA256) and POSTs it. No transaction is open during the call, so a slow receiver can't hold a lock or a database connection. Heartbeats keep pushing the lease forward while the call runs."],
+          refs: ["StepProcessor", "DeliveryStep", "ADR 0010", "CLAUDE.md: no transaction during a network call"],
+          f: (s) => {
+            s.clock = "12:00:00.2";
+            s.attempts.push({ run: "r1", kind: "EXECUTE", n: 1, worker: "W1", outcome: "" });
+            run(s, "r1").steps[0][1] = "RUNNING";
+            worker(s, "W1").note = "POST in flight, token 1";
+            say(s, "W1", "POST https://hooks.acme.example/in · webhook-id evt_7 · signed", "sent");
+          },
+        },
+        {
+          t: "Record the result, fenced by the token",
+          d: ["The receiver answers 200. W1 records the result in one transaction, and its first statement is the fence: delete the task <em>only if the token is still mine</em>. One row matches, so W1 still owns it.",
+              "In the same transaction the completion hook marks the delivery DELIVERED and the run COMPLETED. The webhook tables and the engine's state commit together, or not at all."],
+          sql: "BEGIN;\nDELETE FROM engine.task\nWHERE  id = 41 AND lease_token = 1;   <span class=\"c\">-- 1 row: still ours</span>\nUPDATE engine.step_attempt SET outcome = 'COMPLETED' ...;\n<span class=\"c\">-- completion hook, same transaction:</span>\nUPDATE webhook.delivery SET status = 'DELIVERED' ...;\nUPDATE engine.workflow_run SET status = 'COMPLETED' ...;\nCOMMIT;",
+          refs: ["ADR 0004", "CompletionHook", "TaskRepository"],
+          f: (s) => {
+            s.clock = "12:00:00.3";
+            say(s, "receiver", "applied evt_7", "200 OK");
+            task(s, 41).st = "deleted";
+            s.attempts[0].outcome = "COMPLETED";
+            Object.assign(run(s, "r1"), { status: "COMPLETED", delivery: "DELIVERED" });
+            run(s, "r1").steps[0][1] = "COMPLETED";
+            Object.assign(worker(s, "W1"), { st: "idle", note: "polling for due rows" });
+          },
+        },
+        {
+          t: "The queue holds only pending work",
+          d: ["The task row is gone, so the table stays as small as the backlog. The history stays in <code>workflow_run</code>, <code>step_attempt</code> and the delivery log until retention deletes it, after 7 days by default.",
+              "The next scenarios break this path on purpose."],
+          refs: ["ADR 0016", "ADR 0027"],
+          f: (s) => { s.clock = "12:00:00.4"; },
+        },
+      ],
+    },
+
+    {
+      id: "crash", name: "Worker crash", sub: "the lease runs out (S-1)",
+      init: {
+        clock: "12:00:00.2",
+        workers: [W("W1", "running", "POST in flight, token 1"), W("W2", "idle", "polling for due rows")],
+        tasks: [{ id: 41, run: "r1", step: "0 deliver", runAt: "12:00:30.1", st: "leased", owner: "W1", token: 1, attempt: 1 }],
+        runs: [{ id: "r1", type: "webhook.delivery", status: "RUNNING", steps: [["deliver", "RUNNING"]], delivery: "PENDING" }],
+        attempts: [{ run: "r1", kind: "EXECUTE", n: 1, worker: "W1", outcome: "" }],
+        log: [{ who: "W1", what: "POST · webhook-id evt_7", tone: "sent" }],
+      },
+      steps: [
+        {
+          t: "W1 is in the middle of a delivery",
+          d: ["W1 holds task 41 with token 1, and its lease runs until 12:00:30.1. Its request has reached the receiver, which applied the event."],
+          refs: ["S-1", "WorkerCrashChaosIT"],
+          f: (s) => { say(s, "receiver", "applied evt_7", "200 OK"); },
+        },
+        {
+          t: "W1 is killed before it records anything",
+          d: ["SIGKILL: no shutdown hook runs, and the 200 never gets recorded. Nobody is told. There is no coordinator and no failure detector.",
+              "The row still says W1 owns it until 12:00:30.1. That lease is the only thing standing between this task and every other worker."],
+          refs: ["S-1"],
+          f: (s) => { Object.assign(worker(s, "W1"), { st: "dead", note: "killed (SIGKILL)" }); },
+        },
+        {
+          t: "The lease runs out",
+          d: ["At 12:00:30.1, <code>run_at &lt;= now()</code> is true again. A due row and an expired lease are the same condition, so the normal claim query finds it. No special recovery code is involved.",
+              "Recovery time is bounded by configuration: at most one lease (30 s) plus one poll interval."],
+          refs: ["ADR 0004", "requirements §3 latency"],
+          f: (s) => { s.clock = "12:00:30.2"; Object.assign(task(s, 41), { st: "expired" }); },
+        },
+        {
+          t: "W2 takes it over with a new token",
+          d: ["W2's claim takes the row: owner W2, token 2, attempt 2, a fresh 30 s lease. The <code>steadyflow.tasks.lease_expired</code> counter goes up, because this claim took over an expired lease.",
+              "Token 1 is now worthless. Anything still holding it can no longer write about this task."],
+          refs: ["EngineMetrics", "TaskRepository.claim"],
+          f: (s) => {
+            s.clock = "12:00:30.3";
+            Object.assign(task(s, 41), { st: "leased", owner: "W2", token: 2, attempt: 2, runAt: "12:01:00.3" });
+            Object.assign(worker(s, "W2"), { st: "running", note: "holds task 41, token 2" });
+            s.attempts.push({ run: "r1", kind: "EXECUTE", n: 2, worker: "W2", outcome: "" });
+          },
+        },
+        {
+          t: "The same event goes out again",
+          d: ["W2 can't know that the receiver already applied the event, so it sends it again, with the same <code>webhook-id</code>. The receiver sees an ID it has applied and drops the duplicate.",
+              "This is at-least-once delivery. Exactly-once delivery to a receiver isn't possible when acknowledgements can be lost, so the stable event ID makes repeats safe."],
+          refs: ["F-17", "requirements §3 delivery semantics"],
+          f: (s) => {
+            s.clock = "12:00:30.4";
+            say(s, "W2", "POST · webhook-id evt_7 (same ID)", "sent");
+            say(s, "receiver", "evt_7 already applied, dropped as a duplicate", "200 OK");
+          },
+        },
+        {
+          t: "Recorded once, delivered at least once",
+          d: ["W2's fenced delete matches token 2, so the result is recorded: DELIVERED. Attempt 1 stays in the history with no outcome, because nobody knows what happened to it. The delivery log shows the tenant the same.",
+              "The engine's own record is exactly once, and delivery is at least once. The chaos suite counts these duplicates in every run instead of hiding them."],
+          sql: "DELETE FROM engine.task WHERE id = 41 AND lease_token = 2;   <span class=\"c\">-- 1 row</span>",
+          refs: ["INV-1", "INV-4", "chaos/results/"],
+          f: (s) => {
+            task(s, 41).st = "deleted";
+            s.attempts[1].outcome = "COMPLETED";
+            Object.assign(run(s, "r1"), { status: "COMPLETED", delivery: "DELIVERED" });
+            run(s, "r1").steps[0][1] = "COMPLETED";
+            Object.assign(worker(s, "W2"), { st: "idle", note: "polling for due rows" });
+          },
+        },
+      ],
+    },
+
+    {
+      id: "zombie", name: "Frozen worker", sub: "fencing a late write (S-2)",
+      init: {
+        clock: "12:00:00.2",
+        workers: [W("W1", "running", "POST in flight, token 1"), W("W2", "idle", "polling for due rows")],
+        tasks: [{ id: 41, run: "r1", step: "0 deliver", runAt: "12:00:30.1", st: "leased", owner: "W1", token: 1, attempt: 1 }],
+        runs: [{ id: "r1", type: "webhook.delivery", status: "RUNNING", steps: [["deliver", "RUNNING"]], delivery: "PENDING" }],
+        attempts: [{ run: "r1", kind: "EXECUTE", n: 1, worker: "W1", outcome: "" }],
+        log: [{ who: "W1", what: "POST · webhook-id evt_7", tone: "sent" }],
+      },
+      steps: [
+        {
+          t: "W1 is in the middle of a delivery",
+          d: ["W1 holds task 41 with token 1. This time W1 won't die. It will stop and later come back, which is the harder case."],
+          refs: ["S-2", "StalledWorkerChaosIT"],
+          f: () => {},
+        },
+        {
+          t: "W1 freezes",
+          d: ["A long garbage-collection pause, a VM migration, or <code>docker pause</code> in the chaos test. W1's threads stop, its heartbeats stop, and the lease is no longer extended.",
+              "From outside, a frozen worker looks exactly like a dead one. The difference is that it will wake up believing it still owns the task."],
+          refs: ["S-2"],
+          f: (s) => { s.clock = "12:00:05.0"; Object.assign(worker(s, "W1"), { st: "frozen", note: "paused, heartbeats stopped" }); say(s, "receiver", "applied evt_7 (W1's request)", "200 OK"); },
+        },
+        {
+          t: "The lease expires and W2 takes over",
+          d: ["At 12:00:30.1 the row is due again. W2 claims it with token 2 and sends the event."],
+          refs: ["TaskRepository.claim"],
+          f: (s) => {
+            s.clock = "12:00:30.3";
+            Object.assign(task(s, 41), { st: "leased", owner: "W2", token: 2, attempt: 2, runAt: "12:01:00.3" });
+            Object.assign(worker(s, "W2"), { st: "running", note: "holds task 41, token 2" });
+            s.attempts.push({ run: "r1", kind: "EXECUTE", n: 2, worker: "W2", outcome: "" });
+            say(s, "W2", "POST · webhook-id evt_7 (same ID)", "sent");
+          },
+        },
+        {
+          t: "W2 records its result",
+          d: ["W2's fenced delete matches token 2. The delivery is DELIVERED and the run COMPLETED."],
+          sql: "DELETE FROM engine.task WHERE id = 41 AND lease_token = 2;   <span class=\"c\">-- 1 row</span>",
+          refs: ["CompletionHook"],
+          f: (s) => {
+            s.clock = "12:00:30.4";
+            say(s, "receiver", "evt_7 already applied, dropped as a duplicate", "200 OK");
+            task(s, 41).st = "deleted";
+            s.attempts[1].outcome = "COMPLETED";
+            Object.assign(run(s, "r1"), { status: "COMPLETED", delivery: "DELIVERED" });
+            run(s, "r1").steps[0][1] = "COMPLETED";
+            Object.assign(worker(s, "W2"), { st: "idle", note: "polling for due rows" });
+          },
+        },
+        {
+          t: "W1 wakes up with a stale result, and the fence rejects it",
+          d: ["W1 resumes, sees the 200 it got before freezing, and tries to record it with <em>its</em> token, 1. Its delete matches zero rows. The engine throws <code>LeaseLostException</code> and rolls back the whole transaction, completion hook included. Nothing W1 wrote survives.",
+              "The token is a counter, not a timestamp, so clock skew between machines can't fool it. If W1 had woken before W2 finished, the row would hold token 2 and W1's write would fail the same way."],
+          sql: "BEGIN;\nDELETE FROM engine.task\nWHERE  id = 41 AND lease_token = 1;   <span class=\"c\">-- 0 rows: not ours any more</span>\n<span class=\"c\">-- LeaseLostException</span>\nROLLBACK;",
+          refs: ["ADR 0004", "LeaseLostException", "INV-2"],
+          f: (s) => {
+            s.clock = "12:00:41.0";
+            Object.assign(worker(s, "W1"), { st: "fenced", note: "token 1 is stale; result discarded" });
+            s.attempts[0].outcome = "";
+          },
+        },
+        {
+          t: "One recorded result",
+          d: ["The engine recorded exactly one result, W2's. The receiver got two requests with the same ID and applied one. W1 goes back to work as normal.",
+              "Fencing protects the engine's state; the idempotency key protects the outside world. Both are needed."],
+          refs: ["INV-2", "S-2"],
+          f: (s) => { Object.assign(worker(s, "W1"), { st: "idle", note: "polling for due rows" }); },
+        },
+      ],
+    },
+
+    {
+      id: "retry", name: "Retries", sub: "backoff, dead letter, requeue",
+      init: {
+        clock: "12:00:00.1", receiverMode: "failing: HTTP 500",
+        workers: [W("W1", "running", "holds task 41, token 1"), W("W2", "idle", "polling for due rows")],
+        tasks: [{ id: 41, run: "r1", step: "0 deliver", runAt: "12:00:30.1", st: "leased", owner: "W1", token: 1, attempt: 1 }],
+        runs: [{ id: "r1", type: "webhook.delivery", status: "RUNNING", steps: [["deliver", "RUNNING"]], delivery: "PENDING" }],
+        attempts: [{ run: "r1", kind: "EXECUTE", n: 1, worker: "W1", outcome: "" }],
+        log: [],
+      },
+      steps: [
+        {
+          t: "The receiver is failing",
+          d: ["The tenant's endpoint answers HTTP 500 to everything. W1 holds attempt 1 of the delivery."],
+          refs: ["S-4", "S-5"],
+          f: (s) => { say(s, "W1", "POST · webhook-id evt_7", "sent"); },
+        },
+        {
+          t: "Attempt 1 fails, and the retry is a row with a later run_at",
+          d: ["The step returns Retry. W1's fenced update gives the lease back, moves the token on, and sets <code>run_at</code> to now plus a random backoff.",
+              "Backoff is capped exponential with full jitter: after attempt <em>n</em> the wait is random between 0 and min(5 min, 1 s × 2<sup>n−1</sup>), so up to 1 s here. The jitter stops a crowd of failed deliveries coming back in lockstep. The retry is a row, so it survives a restart of every process."],
+          sql: "UPDATE engine.task\nSET    run_at = now() + interval '0.6 s',\n       lease_owner = NULL,\n       lease_token = lease_token + 1\nWHERE  id = 41 AND lease_token = 1;",
+          refs: ["ADR 0005", "Backoff", "TaskRepository.rescheduleFenced"],
+          f: (s) => {
+            s.clock = "12:00:00.2";
+            say(s, "receiver", "evt_7", "HTTP 500");
+            Object.assign(task(s, 41), { st: "waiting", owner: "", token: 2, runAt: "12:00:00.8" });
+            s.attempts[0].outcome = "RETRY";
+            run(s, "r1").delivery = "RETRYING";
+            run(s, "r1").steps[0][1] = "PENDING";
+            Object.assign(worker(s, "W1"), { st: "idle", note: "polling for due rows" });
+          },
+        },
+        {
+          t: "Attempt 2, from whichever worker gets there first",
+          d: ["At 12:00:00.8 the row is due. W2 happens to claim it: token 3, attempt 2. Another 500. The next wait is random up to 2 s; this time 1.4 s."],
+          refs: ["ADR 0005"],
+          f: (s) => {
+            s.clock = "12:00:00.9";
+            Object.assign(task(s, 41), { st: "waiting", owner: "", token: 4, attempt: 2, runAt: "12:00:02.3" });
+            s.attempts.push({ run: "r1", kind: "EXECUTE", n: 2, worker: "W2", outcome: "RETRY" });
+            say(s, "W2", "POST · webhook-id evt_7", "sent");
+            say(s, "receiver", "evt_7", "HTTP 500");
+          },
+        },
+        {
+          t: "Attempts 3 to 7",
+          d: ["The same thing five more times, with ceilings of 4, 8, 16, 32 and 64 s. Every claim and every reschedule moves the token on, so after attempt 7 it is 14. The delivery log shows the tenant each attempt with its status code."],
+          refs: ["webhook.delivery_attempt", "GET /v1/deliveries/{id}/attempts"],
+          f: (s) => {
+            s.clock = "12:01:52.0";
+            Object.assign(task(s, 41), { token: 14, attempt: 7, runAt: "12:02:31.5" });
+            for (let n = 3; n <= 7; n++) s.attempts.push({ run: "r1", kind: "EXECUTE", n, worker: n % 2 ? "W1" : "W2", outcome: "RETRY" });
+            say(s, "W1, W2", "attempts 3 to 7 · webhook-id evt_7 each time", "HTTP 500 ×5");
+          },
+        },
+        {
+          t: "Attempt 8 fails: dead-lettered, never retried for ever",
+          d: ["Attempt 8 is the last one the budget allows. The fenced delete removes the task, the step becomes FAILED with \"HTTP 500 (attempts exhausted)\", and the run DEAD_LETTERED. The hook is told DEAD_LETTERED and marks the delivery the same, in the same transaction.",
+              "Dead-lettered deliveries are listed by <code>GET /v1/deliveries?status=DEAD_LETTERED</code> and kept for 30 days by default, so someone can look at them and requeue."],
+          sql: "DELETE FROM engine.task WHERE id = 41 AND lease_token = 15;\nUPDATE engine.step_run SET status = 'FAILED' ...;\nUPDATE engine.workflow_run SET status = 'DEAD_LETTERED' ...;\nUPDATE webhook.delivery SET status = 'DEAD_LETTERED' ...;",
+          refs: ["F-5", "StepProcessor.failPermanently"],
+          f: (s) => {
+            s.clock = "12:02:31.6";
+            Object.assign(task(s, 41), { st: "deleted", owner: "W1", token: 15, attempt: 8 });
+            s.attempts.push({ run: "r1", kind: "EXECUTE", n: 8, worker: "W1", outcome: "RETRY" });
+            say(s, "W1", "POST · webhook-id evt_7", "sent");
+            say(s, "receiver", "evt_7", "HTTP 500");
+            Object.assign(run(s, "r1"), { status: "DEAD_LETTERED", delivery: "DEAD_LETTERED" });
+            run(s, "r1").steps[0][1] = "FAILED";
+          },
+        },
+        {
+          t: "The receiver is fixed, and the tenant requeues",
+          d: ["<code>POST /v1/deliveries/{id}/requeue</code>. In one transaction the run moves from DEAD_LETTERED back to RUNNING, on the condition that it is still dead-lettered, so two requeues at once can't both win. A new task is inserted, due now.",
+              "Requeue resets the retry <em>budget</em>, not the attempt numbers: the task remembers it was requeued at attempt 8, so the next attempt is number 9 and it gets a fresh 8."],
+          sql: "UPDATE engine.workflow_run SET status = 'RUNNING'\nWHERE  id = :run AND status = 'DEAD_LETTERED';\nINSERT INTO engine.task (..., run_at, attempt, requeued_at_attempt)\nVALUES (..., now(), 8, 8);",
+          refs: ["ADR 0022", "RequeueService", "WorkflowEngine.requeue"],
+          f: (s) => {
+            s.clock = "12:30:00.0"; s.receiverMode = "healthy";
+            s.tasks.push({ id: 42, run: "r1", step: "0 deliver", runAt: "12:30:00.0", st: "due", owner: "", token: 0, attempt: 8 });
+            Object.assign(run(s, "r1"), { status: "RUNNING" });
+            run(s, "r1").steps[0][1] = "PENDING";
+            say(s, "tenant", "POST /v1/deliveries/d-1/requeue", "202");
+          },
+        },
+        {
+          t: "Attempt 9 is delivered",
+          d: ["A worker claims task 42 as attempt 9, the receiver answers 200, and the delivery is DELIVERED. The history keeps all nine attempts, so the tenant can see exactly what happened and when."],
+          refs: ["RequeueIT"],
+          f: (s) => {
+            s.clock = "12:30:00.2";
+            task(s, 42).st = "deleted";
+            Object.assign(task(s, 42), { owner: "W2", token: 1, attempt: 9 });
+            s.attempts.push({ run: "r1", kind: "EXECUTE", n: 9, worker: "W2", outcome: "COMPLETED" });
+            say(s, "W2", "POST · webhook-id evt_7", "sent");
+            say(s, "receiver", "applied evt_7", "200 OK");
+            Object.assign(run(s, "r1"), { status: "COMPLETED", delivery: "DELIVERED" });
+            run(s, "r1").steps[0][1] = "COMPLETED";
+          },
+        },
+      ],
+    },
+
+    {
+      id: "circuit", name: "Circuit breaker", sub: "one endpoint down",
+      init: {
+        clock: "12:00:00.0",
+        workers: [W("W1", "running", "holds task 51 (ep-2)"), W("W2", "idle", "polling for due rows")],
+        tasks: [
+          { id: 51, run: "r21", step: "0 deliver", runAt: "12:00:30.0", st: "leased", owner: "W1", token: 3, attempt: 2 },
+          { id: 52, run: "r22", step: "0 deliver", runAt: "12:00:09.0", st: "due", owner: "", token: 0, attempt: 0 },
+          { id: 53, run: "r23", step: "0 deliver", runAt: "12:00:09.5", st: "due", owner: "", token: 0, attempt: 0 },
+          { id: 54, run: "r11", step: "0 deliver", runAt: "12:00:09.8", st: "due", owner: "", token: 0, attempt: 0 },
+        ],
+        runs: [
+          { id: "r21", type: "delivery → ep-2", status: "RUNNING", steps: [["deliver", "RUNNING"]], delivery: "RETRYING" },
+          { id: "r22", type: "delivery → ep-2", status: "RUNNING", steps: [["deliver", "PENDING"]], delivery: "PENDING" },
+          { id: "r23", type: "delivery → ep-2", status: "RUNNING", steps: [["deliver", "PENDING"]], delivery: "PENDING" },
+          { id: "r11", type: "delivery → ep-1", status: "RUNNING", steps: [["deliver", "PENDING"]], delivery: "PENDING" },
+        ],
+        circuit: [{ ep: "ep-2", state: "CLOSED", fails: 4, until: "" }, { ep: "ep-1", state: "CLOSED", fails: 0, until: "" }],
+        log: [{ who: "W1", what: "POST → ep-2 · webhook-id evt_21", tone: "sent" }],
+      },
+      steps: [
+        {
+          t: "One endpoint stops answering",
+          d: ["Endpoint ep-2 times out on every request, and its circuit has counted 4 consecutive failures. ep-1, another tenant endpoint, is healthy. Each worker also caps its in-flight requests per endpoint (the bulkhead, 8), so a hanging endpoint can't take every slot."],
+          refs: ["ADR 0012", "S-5", "webhook.endpoint_circuit"],
+          f: () => {},
+        },
+        {
+          t: "The fifth failure opens the circuit",
+          d: ["W1's request times out after the 10 s request timeout. The step returns Retry, and in the same transaction the circuit row for ep-2 becomes OPEN for 30 s.",
+              "The circuit lives in PostgreSQL, so every worker sees the same state. A per-process breaker would let each worker discover the outage on its own."],
+          refs: ["CircuitRules", "CircuitBreaker", "ADR 0012"],
+          f: (s) => {
+            s.clock = "12:00:10.0";
+            say(s, "ep-2", "evt_21", "timeout");
+            Object.assign(task(s, 51), { st: "waiting", owner: "", token: 4, runAt: "12:00:11.3" });
+            Object.assign(s.circuit[0], { state: "OPEN", fails: 0, until: "12:00:40.0" });
+            Object.assign(worker(s, "W1"), { st: "idle", note: "polling for due rows" });
+          },
+        },
+        {
+          t: "Held, not attempted, and spread out",
+          d: ["W2 claims task 52, asks the circuit, and is told to wait. The step returns Defer: the attempt is given back (<code>attempt - 1</code>), no attempt row is written, and the task comes back at a random time in the next open period, between 12:00:40 and 12:01:10. Task 53 gets its own random time.",
+              "Spreading them out matters: an early version deferred everything to almost the same instant, and the herd slowed healthy endpoints by 1.73× in a load test (ADR 0030). Meanwhile W1 delivers task 54 to ep-1 as normal."],
+          sql: "UPDATE engine.task\nSET    run_at = '12:00:57.2', attempt = attempt - 1,\n       lease_owner = NULL, lease_token = lease_token + 1\nWHERE  id = 52 AND lease_token = 1;",
+          refs: ["ADR 0030", "TaskRepository.returnUncountedFenced"],
+          f: (s) => {
+            s.clock = "12:00:11.0";
+            Object.assign(task(s, 52), { st: "waiting", token: 2, attempt: 0, runAt: "12:00:57.2" });
+            Object.assign(task(s, 53), { st: "waiting", token: 2, attempt: 0, runAt: "12:00:46.1" });
+            task(s, 54).st = "deleted";
+            Object.assign(task(s, 54), { owner: "W1", token: 1, attempt: 1 });
+            Object.assign(run(s, "r11"), { status: "COMPLETED", delivery: "DELIVERED" });
+            run(s, "r11").steps[0][1] = "COMPLETED";
+            say(s, "W1", "POST → ep-1 · webhook-id evt_11", "200 OK");
+            worker(s, "W2").note = "deferred 52 and 53: circuit OPEN";
+          },
+        },
+        {
+          t: "One worker gets to probe",
+          d: ["At 12:00:46 the open period is over and task 53 is due. W1 claims it and asks the circuit, which hands W1 the probe and goes HALF_OPEN. Only one request tests the endpoint. Anything else for ep-2 that comes due during the probe is deferred again by up to 5 s.",
+              "Task 51, the retry from before, comes due during the open period and is deferred the same way, without spending an attempt."],
+          refs: ["CircuitRules", "circuit.probe-lease"],
+          f: (s) => {
+            s.clock = "12:00:46.2";
+            Object.assign(task(s, 53), { st: "leased", owner: "W1", token: 3, attempt: 1, runAt: "12:01:16.2" });
+            Object.assign(task(s, 51), { runAt: "12:01:02.8", token: 6 });
+            Object.assign(s.circuit[0], { state: "HALF_OPEN" });
+            Object.assign(worker(s, "W1"), { st: "running", note: "holds the probe (task 53)" });
+            say(s, "W1", "POST → ep-2 · webhook-id evt_23 · probe", "sent");
+          },
+        },
+        {
+          t: "The probe succeeds, so the circuit closes",
+          d: ["ep-2 is back and answers 200. The circuit is CLOSED, and the held deliveries go out as they come due. Had the probe failed, the circuit would reopen for twice as long, 60 s, doubling up to 10 min.",
+              "A delivery held back for longer than <code>delivery.max-age</code> (24 h) is dead-lettered instead of deferred for ever, so it can be seen and requeued."],
+          refs: ["ADR 0024", "PersistentFailureChaosIT"],
+          f: (s) => {
+            s.clock = "12:00:46.4";
+            say(s, "ep-2", "evt_23", "200 OK");
+            task(s, 53).st = "deleted";
+            Object.assign(run(s, "r23"), { status: "COMPLETED", delivery: "DELIVERED" });
+            run(s, "r23").steps[0][1] = "COMPLETED";
+            Object.assign(s.circuit[0], { state: "CLOSED", until: "" });
+            Object.assign(worker(s, "W1"), { st: "idle", note: "polling for due rows" });
+          },
+        },
+      ],
+    },
+
+    {
+      id: "saga", name: "Saga", sub: "undo finished steps, newest first",
+      init: {
+        clock: "12:00:00.0", showKind: true, outsideTitle: "Outside world (airline, hotel, bank)",
+        workers: [W("W1", "running", "holds task 64: charge-card"), W("W2", "idle", "polling for due rows")],
+        tasks: [{ id: 64, run: "r7", step: "3 charge-card", kind: "EXECUTE", runAt: "12:00:30.0", st: "leased", owner: "W1", token: 1, attempt: 1 }],
+        runs: [{ id: "r7", type: "trip", status: "RUNNING", steps: [["reserve-flight ↺", "COMPLETED"], ["reserve-hotel ↺", "COMPLETED"], ["send-email", "COMPLETED"], ["charge-card", "RUNNING"]], delivery: "—" }],
+        attempts: [],
+        log: [
+          { who: "airline", what: "reserve · key r7:0 → flight F-1", tone: "done" },
+          { who: "hotel", what: "reserve · key r7:1 → booking H-1", tone: "done" },
+          { who: "mail", what: "confirmation sent · key r7:2", tone: "done" },
+        ],
+      },
+      steps: [
+        {
+          t: "A trip booking, three steps done",
+          d: ["The engine is generic: this workflow is from the engine's tests (<code>SagaIT</code>), not the webhook service. Four steps run one at a time. The flight and hotel steps declare an undo (marked ↺); the email doesn't need one.",
+              "No database transaction covers an airline, a hotel and a bank, so nothing rolls back by itself. Undoing means new actions."],
+          refs: ["ADR 0007", "ADR 0032", "StepDefinition.withCompensation"],
+          f: () => {},
+        },
+        {
+          t: "The charge fails for good",
+          d: ["The bank declines the card, and the step returns Fail. In <em>one</em> transaction the engine deletes the task, marks charge-card FAILED, finds the nearest earlier step with an undo (the hotel, skipping the email), sets the run COMPENSATING, and inserts a COMPENSATE task.",
+              "One transaction matters: a crash can't leave a failed step with nothing scheduled to undo it. The failed step itself isn't undone, because it never completed."],
+          sql: "DELETE FROM engine.task WHERE id = 64 AND lease_token = 1;\nUPDATE engine.step_run SET status = 'FAILED'       ... step 3;\nUPDATE engine.workflow_run SET status = 'COMPENSATING', current_step = 1;\nUPDATE engine.step_run SET status = 'COMPENSATING' ... step 1;\nINSERT INTO engine.task (kind = 'COMPENSATE', step_index = 1, run_at = now());",
+          refs: ["StepProcessor.failPermanently", "WorkflowDefinition.lastCompensableBefore"],
+          f: (s) => {
+            s.clock = "12:00:00.4";
+            say(s, "bank", "charge · key r7:3", "declined");
+            task(s, 64).st = "deleted";
+            s.tasks.push({ id: 65, run: "r7", step: "1 reserve-hotel", kind: "COMPENSATE", runAt: "12:00:00.4", st: "due", owner: "", token: 0, attempt: 0 });
+            const r = run(s, "r7"); r.status = "COMPENSATING"; r.steps[3][1] = "FAILED"; r.steps[1][1] = "COMPENSATING";
+            Object.assign(worker(s, "W1"), { st: "idle", note: "polling for due rows" });
+          },
+        },
+        {
+          t: "Undo the hotel, with its own key",
+          d: ["W2 claims task 65. An undo is an ordinary task, so it gets the lease, fencing, timeout and retries like any step, under its own retry policy.",
+              "Its context includes its own step's output, booking H-1, which a step's context wouldn't. Its idempotency key is <code>r7:1:compensate</code>. Had it reused the step's key <code>r7:1</code>, the hotel would treat the cancel as a repeat of the booking and do nothing."],
+          refs: ["CompensationContext", "ADR 0032"],
+          f: (s) => {
+            s.clock = "12:00:00.6";
+            task(s, 65).st = "deleted"; Object.assign(task(s, 65), { owner: "W2", token: 1, attempt: 1 });
+            say(s, "hotel", "cancel H-1 · key r7:1:compensate", "done");
+            s.tasks.push({ id: 66, run: "r7", step: "0 reserve-flight", kind: "COMPENSATE", runAt: "12:00:00.6", st: "due", owner: "", token: 0, attempt: 0 });
+            const r = run(s, "r7"); r.steps[1][1] = "COMPENSATED"; r.steps[0][1] = "COMPENSATING";
+          },
+        },
+        {
+          t: "Undo the flight, then the saga is done",
+          d: ["The flight's undo runs next: newest first, one at a time, so a step is never undone before the steps that depend on it. With nothing earlier left to undo, the run is COMPENSATED, a terminal state.",
+              "If an undo fails for good, the run is dead-lettered half undone, with that step COMPENSATION_FAILED. A requeue then resumes undoing at that step. It doesn't re-run any step or undo anything twice."],
+          refs: ["SagaIT", "INV-5", "WorkflowEngine.requeue"],
+          f: (s) => {
+            s.clock = "12:00:00.8";
+            task(s, 66).st = "deleted"; Object.assign(task(s, 66), { owner: "W1", token: 1, attempt: 1 });
+            say(s, "airline", "cancel F-1 · key r7:0:compensate", "done");
+            const r = run(s, "r7"); r.status = "COMPENSATED"; r.steps[0][1] = "COMPENSATED";
+          },
+        },
+      ],
+    },
+
+    {
+      id: "fair", name: "Tenant fairness", sub: "a noisy tenant (F-14)",
+      init: {
+        clock: "12:00:05.0", fair: true,
+        workers: [W("W1", "claiming", "8 free slots"), W("W2", "running", "64 of 64 slots busy")],
+        queue: [
+          { tenant: "noisy", due: 40, oldest: "11:59:50.0", note: "a burst" },
+          { tenant: "q1", due: 2, oldest: "12:00:01.0", note: "" },
+          { tenant: "q2", due: 2, oldest: "12:00:02.0", note: "" },
+          { tenant: "q3", due: 2, oldest: "12:00:03.0", note: "" },
+          { tenant: "q4", due: 0, oldest: "tomorrow 09:00", note: "only a delayed step" },
+        ],
+        slots: [], claimMode: "",
+      },
+      steps: [
+        {
+          t: "One tenant sends a burst",
+          d: ["Tenant <em>noisy</em> has 40 deliveries queued, all older than everything the quiet tenants q1 to q3 just sent. q4's only task is a delayed step due tomorrow. W1 has 8 free slots to fill. Each task's <code>partition_key</code> is its tenant."],
+          refs: ["S-9", "F-14", "ADR 0031"],
+          f: () => {},
+        },
+        {
+          t: "Oldest first: the quiet tenants wait behind the burst",
+          d: ["The plain claim takes the 8 oldest due rows, and every one belongs to <em>noisy</em>. The quiet tenants' tasks are newer, so they wait until the burst older than them has drained.",
+              "Measured with oldest first in a 25× burst, the quiet tenants' p95 was 5.92 s and the noisy tenant's 6.09 s: everyone waited together."],
+          refs: ["README: Measured results", "loadtest/"],
+          f: (s) => { s.claimMode = "oldest first (before M8)"; s.slots = Array(8).fill("noisy"); },
+        },
+        {
+          t: "Fair claim, part 1: who has due work?",
+          d: ["The fair pass first finds each tenant with a task, one index probe per tenant: a recursive query skips along the <code>(partition_key, run_at)</code> index, reading each tenant's oldest <code>run_at</code>. A tenant with 10,000 tasks costs the same probe as a tenant with one.",
+              "It keeps only tenants whose oldest task is due, so q4 is skipped. Without that check, tenants with only delayed or leased tasks could fill the list, and the claim would take nothing while due work waited."],
+          refs: ["FairClaimer", "task_partition_run_at_idx", "FairClaimIT"],
+          f: (s) => { s.claimMode = "fair: finding tenants with due work"; s.slots = []; s.queue[4].note = "skipped: nothing due"; for (let i = 0; i < 4; i++) s.queue[i].note = i === 0 ? "a burst · due" : "due"; },
+        },
+        {
+          t: "Fair claim, part 2: an even share each",
+          d: ["Four tenants have due work, so each gets up to ⌈8 / 4⌉ = 2 of its oldest due tasks, dealt in turns from W1's rotation cursor. The quiet tenants are served in this claim, whatever the size of the burst.",
+              "Measured in the same 25× burst with the fair claim: the quiet tenants' p95 was 128.5 ms and the noisy tenant's 2.17 s. The noisy tenant now carries its own backlog."],
+          refs: ["ADR 0031", "README: Measured results"],
+          f: (s) => {
+            s.claimMode = "fair: even share, then fill";
+            s.slots = ["noisy", "q1", "q2", "q3", "noisy", "q1", "q2", "q3"];
+            s.queue[0].due = 38; s.queue[1].due = 0; s.queue[2].due = 0; s.queue[3].due = 0;
+            for (let i = 1; i < 4; i++) s.queue[i].note = "served";
+          },
+        },
+        {
+          t: "Any slots left go to the oldest work",
+          d: ["On W1's next claim the quiet tenants have nothing due, so <em>noisy</em> gets all 8 slots. The claim is work-conserving: fairness never leaves a slot empty while work is due.",
+              "Fairness here is per worker and per claim, not a quota. Each worker keeps its rotation cursor in memory. A full worker waits for a free slot and claims at once, instead of backing off as if it were idle; that fix came with the fair claim."],
+          refs: ["ADR 0031", "Worker"],
+          f: (s) => {
+            s.clock = "12:00:05.3";
+            s.claimMode = "fair: only one tenant due";
+            s.slots = Array(8).fill("noisy");
+            s.queue[0].due = 30; s.queue[0].note = "draining";
+          },
+        },
+      ],
+    },
+  ];
+
+  // Precompute every step's state from the scenario's initial state.
+  for (const sc of SCENARIOS) {
+    let s = clone(sc.init);
+    sc.states = sc.steps.map((step) => {
+      s = clone(s);
+      if (s.tasks) s.tasks = s.tasks.filter((t) => t.st !== "deleted");
+      step.f(s);
+      return clone(s);
+    });
+  }
+
+  // ---------- rendering ----------
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  let prevValues = new Map();
+  let nextValues = new Map();
+
+  // A cell whose value differs from the previous step's flashes.
+  const cell = (key, html, raw, extra) => {
+    const value = raw === undefined ? html : raw;
+    nextValues.set(key, String(value));
+    const changed = prevValues.size && prevValues.get(key) !== String(value);
+    return `<td class="${changed ? "changed" : ""} ${extra || ""}">${html}</td>`;
+  };
+
+  const taskPill = (st) => ({
+    due: '<span class="pill p-due">due</span>',
+    leased: '<span class="pill p-leased">leased</span>',
+    waiting: '<span class="pill p-waiting">waiting</span>',
+    expired: '<span class="pill p-due">due · lease expired</span>',
+    deleted: '<span class="pill p-ghost">deleted</span>',
+  }[st] || esc(st));
+
+  const statusPill = (v) => {
+    const good = ["COMPLETED", "DELIVERED", "COMPENSATED", "CLOSED"];
+    const bad = ["FAILED", "DEAD_LETTERED", "COMPENSATION_FAILED", "OPEN"];
+    const undo = ["COMPENSATING"];
+    const lease = ["RUNNING", "HALF_OPEN"];
+    const cls = good.includes(v) ? "p-ok" : bad.includes(v) ? "p-bad" : undo.includes(v) ? "p-undo" : lease.includes(v) ? "p-leased" : "p-waiting";
+    return `<span class="pill ${cls}">${esc(v)}</span>`;
+  };
+
+  const workerPill = (st) => {
+    const map = { idle: "p-idle", claiming: "p-due", running: "p-leased", dead: "p-bad", frozen: "p-undo", fenced: "p-bad" };
+    return `<span class="pill ${map[st] || "p-idle"}">${esc(st)}</span>`;
+  };
+
+  const toneClass = (tone) => {
+    if (/^(200|202|done)/.test(tone)) return "p-ok";
+    if (/^(HTTP 5|timeout|declined)/.test(tone)) return "p-bad";
+    if (tone === "sent") return "p-due";
+    return "p-waiting";
+  };
+
+  function renderSystem(sc, s) {
+    nextValues = new Map();
+    const parts = [];
+
+    parts.push(`<div class="block"><div class="block-head"><h3>Workers</h3><span class="clock">clock <b>${esc(s.clock)}</b></span></div>
+      <div class="workers">${s.workers.map((w) => {
+        const k = "w:" + w.id; const v = w.st + "|" + w.note; nextValues.set(k, v);
+        const changed = prevValues.size && prevValues.get(k) !== v;
+        return `<div class="worker ${w.st === "dead" ? "dead" : ""} ${changed ? "changed" : ""}"><div class="row1"><span class="name">${esc(w.id)}</span>${workerPill(w.st)}</div><div class="note">${esc(w.note)}</div></div>`;
+      }).join("")}</div></div>`);
+
+    parts.push(`<div class="flow">claim ↓ · record ↑ · heartbeats ↑</div>`);
+
+    const db = [];
+    if (s.fair) {
+      db.push(`<div class="tablewrap"><table><caption>engine.task, grouped by partition_key (tenant)</caption>
+        <thead><tr><th>tenant</th><th>due tasks</th><th>oldest run_at</th><th>fair pass</th></tr></thead><tbody>
+        ${s.queue.map((q, i) => `<tr>${cell("q:" + i + ":t", esc(q.tenant))}${cell("q:" + i + ":d", q.due)}${cell("q:" + i + ":o", esc(q.oldest))}${cell("q:" + i + ":n", esc(q.note || "—"))}</tr>`).join("")}
+        </tbody></table></div>`);
+      const slots = s.slots.length ? s.slots : Array(8).fill("free");
+      db.push(`<div class="block-head"><h3 class="mono" style="font-size:0.82rem">W1's claim · 8 slots</h3><span class="sub">${esc(s.claimMode || "not claimed yet")}</span></div>
+        <div class="slots">${slots.map((t, i) => { nextValues.set("slot:" + i, t); const ch = prevValues.size && prevValues.get("slot:" + i) !== t; return `<div class="slot t-${t} ${ch ? "changed" : ""}">${t === "free" ? "free" : esc(t)}</div>`; }).join("")}</div>
+        <div class="legend"><span><i class="t-noisy"></i>noisy</span><span><i class="t-q1"></i>q1</span><span><i class="t-q2"></i>q2</span><span><i class="t-q3"></i>q3</span></div>`);
+    } else {
+      const kindCol = !!s.showKind;
+      const rows = s.tasks.length ? s.tasks.map((t) => {
+        const p = "t:" + t.id + ":";
+        return `<tr class="${t.st === "deleted" ? "deleted" : ""}">${cell(p + "id", t.id)}${cell(p + "run", esc(t.run))}${cell(p + "step", esc(t.step))}${kindCol ? cell(p + "kind", esc(t.kind)) : ""}${cell(p + "runAt", esc(t.runAt))}${cell(p + "st", taskPill(t.st), t.st)}${cell(p + "owner", esc(t.owner || "—"))}${cell(p + "token", t.token)}${cell(p + "attempt", t.attempt)}</tr>`;
+      }).join("") : `<tr><td class="empty" colspan="${kindCol ? 9 : 8}">Empty: nothing is pending.</td></tr>`;
+      db.push(`<div class="tablewrap"><table><caption>engine.task · the queue</caption>
+        <thead><tr><th>id</th><th>run</th><th>step</th>${kindCol ? "<th>kind</th>" : ""}<th>run_at</th><th>state</th><th>lease_owner</th><th>lease_token</th><th>attempt</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`);
+    }
+
+    if (s.runs && s.runs.length) {
+      const showDelivery = s.runs.some((r) => r.delivery !== "—");
+      db.push(`<div class="tablewrap"><table><caption>engine.workflow_run + engine.step_run${showDelivery ? " + webhook.delivery" : ""}</caption>
+        <thead><tr><th>run</th><th>type</th><th>status</th><th>steps</th>${showDelivery ? "<th>delivery.status</th>" : ""}</tr></thead><tbody>
+        ${s.runs.map((r) => {
+          const p = "r:" + r.id + ":";
+          const steps = `<div class="steps">${r.steps.map(([n, st]) => `<span title="${esc(n)}">${statusPill(st).replace(">" + esc(st) + "<", ">" + esc(n) + ": " + esc(st) + "<")}</span>`).join("")}</div>`;
+          return `<tr>${cell(p + "id", esc(r.id))}${cell(p + "type", esc(r.type))}${cell(p + "status", statusPill(r.status), r.status)}${cell(p + "steps", steps, JSON.stringify(r.steps))}${showDelivery ? cell(p + "del", statusPill(r.delivery), r.delivery) : ""}</tr>`;
+        }).join("")}</tbody></table></div>`);
+    }
+
+    if (s.attempts && s.attempts.length) {
+      db.push(`<div class="tablewrap"><table><caption>engine.step_attempt · one row per claim that ran the handler</caption>
+        <thead><tr><th>run</th><th>kind</th><th>attempt</th><th>worker</th><th>outcome</th></tr></thead><tbody>
+        ${s.attempts.map((a, i) => { const p = "a:" + i + ":"; return `<tr>${cell(p + "run", esc(a.run))}${cell(p + "kind", esc(a.kind))}${cell(p + "n", a.n)}${cell(p + "w", esc(a.worker))}${cell(p + "o", a.outcome ? esc(a.outcome) : '<span class="pill p-ghost">none (unknown)</span>', a.outcome)}</tr>`; }).join("")}
+        </tbody></table></div>`);
+    }
+
+    if (s.circuit) {
+      db.push(`<div class="tablewrap"><table><caption>webhook.endpoint_circuit · shared by every worker</caption>
+        <thead><tr><th>endpoint</th><th>state</th><th>consecutive failures</th><th>open_until</th></tr></thead><tbody>
+        ${s.circuit.map((c) => { const p = "c:" + c.ep + ":"; return `<tr>${cell(p + "ep", esc(c.ep))}${cell(p + "st", statusPill(c.state), c.state)}${cell(p + "f", c.fails)}${cell(p + "u", esc(c.until || "—"))}</tr>`; }).join("")}
+        </tbody></table></div>`);
+    }
+
+    parts.push(`<div class="block"><div class="block-head"><h3>PostgreSQL</h3><span class="sub">the only shared state</span></div><div class="db">${db.join("")}</div></div>`);
+
+    if (s.log) {
+      parts.push(`<div class="flow">HTTP ↓ · no transaction open</div>`);
+      const title = s.outsideTitle || "Outside world (clients and the tenant's receiver)";
+      const mode = s.receiverMode ? `<span class="sub">receiver: ${esc(s.receiverMode)}</span>` : "";
+      const entries = s.log.length ? s.log.map((e, i) => {
+        const k = "l:" + i; nextValues.set(k, e.who + e.what + e.tone);
+        const ch = prevValues.size && !prevValues.has(k);
+        return `<div class="entry ${ch ? "changed" : ""}"><span class="who">${esc(e.who)}</span><span class="what">${esc(e.what)}</span><span class="pill ${toneClass(e.tone)}">${esc(e.tone)}</span></div>`;
+      }).join("") : `<div class="empty">Nothing has been sent yet.</div>`;
+      parts.push(`<div class="block"><div class="block-head"><h3>${esc(title)}</h3>${mode}</div><div class="log">${entries}</div></div>`);
+    }
+
+    $("system").innerHTML = parts.join("");
+  }
+
+  // ---------- navigation ----------
+  let current = SCENARIOS[0];
+  let index = 0;
+  let timer = null;
+
+  function renderTabs() {
+    $("tabs").innerHTML = SCENARIOS.map((sc) =>
+      `<button type="button" role="tab" id="tab-${sc.id}" aria-selected="${sc === current}" data-id="${sc.id}">${esc(sc.name)}<small>${esc(sc.sub)}</small></button>`).join("");
+  }
+
+  function show(i, fresh) {
+    index = Math.max(0, Math.min(current.steps.length - 1, i));
+    const step = current.steps[index];
+    if (fresh) prevValues = new Map();
+    $("n-eyebrow").textContent = current.name + " · step " + (index + 1) + " of " + current.steps.length;
+    $("n-title").textContent = step.t;
+    $("n-text").innerHTML = step.d.map((p) => `<p>${p}</p>`).join("");
+    const sql = $("n-sql");
+    if (step.sql) { sql.innerHTML = step.sql; sql.hidden = false; } else { sql.hidden = true; }
+    $("n-refs").innerHTML = (step.refs || []).map((r) => `<span>${esc(r)}</span>`).join("");
+    $("n-count").textContent = (index + 1) + " / " + current.steps.length;
+    $("b-prev").disabled = index === 0;
+    $("b-next").disabled = index === current.steps.length - 1;
+    $("n-dots").innerHTML = current.steps.map((st, j) => `<button type="button" aria-label="Step ${j + 1}: ${esc(st.t)}" ${j === index ? 'aria-current="step"' : ""} data-step="${j}"></button>`).join("");
+    renderSystem(current, current.states[index]);
+    prevValues = nextValues;
+  }
+
+  function select(id, keepHash) {
+    const sc = SCENARIOS.find((s) => s.id === id) || SCENARIOS[0];
+    stop();
+    current = sc;
+    renderTabs();
+    show(0, true);
+    if (!keepHash && location.hash !== "#" + sc.id) history.replaceState(null, "", "#" + sc.id);
+  }
+
+  function stop() { if (timer) { clearInterval(timer); timer = null; } $("b-play").textContent = "Play"; }
+  function play() {
+    if (timer) { stop(); return; }
+    if (index === current.steps.length - 1) show(0, true);
+    $("b-play").textContent = "Pause";
+    timer = setInterval(() => { if (index >= current.steps.length - 1) { stop(); return; } show(index + 1); }, 4500);
+  }
+
+  $("tabs").addEventListener("click", (e) => { const b = e.target.closest("button[data-id]"); if (b) select(b.dataset.id); });
+  $("b-prev").addEventListener("click", () => { stop(); show(index - 1); });
+  $("b-next").addEventListener("click", () => { stop(); show(index + 1); });
+  $("b-play").addEventListener("click", play);
+  $("n-dots").addEventListener("click", (e) => { const b = e.target.closest("button[data-step]"); if (b) { stop(); show(Number(b.dataset.step), true); } });
+  document.addEventListener("keydown", (e) => {
+    if (e.target.closest("input, textarea")) return;
+    if (e.key === "ArrowRight") { stop(); show(index + 1); }
+    if (e.key === "ArrowLeft") { stop(); show(index - 1); }
+  });
+  window.addEventListener("hashchange", () => select(location.hash.slice(1), true));
+
+  select(location.hash.slice(1) || "happy", true);
+})();
+</script>
+</body>
+</html>

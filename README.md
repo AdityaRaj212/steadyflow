@@ -2,6 +2,19 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
+<p align="center">
+  <a href="docs/media/steadyflow-overview.mp4">
+    <img src="docs/media/steadyflow-overview.jpg" alt="Watch the 24-second overview: the problem, how steadyflow solves it, and how to run it" width="820">
+  </a>
+  <br>
+  <sub><b><a href="docs/media/steadyflow-overview.mp4">Watch the 24-second overview</a></b>: why webhook delivery fails, how steadyflow survives a crashed worker and a failing receiver, and the three steps to try it. The run shown is an illustration of the documented behaviour, not a recording. For a step-by-step version with the real rows and SQL, open <a href="docs/explainer.html">Inside steadyflow</a>.</sub>
+</p>
+
+> **New to steadyflow? Start here.**
+> 1. **Watch the overview** above for the big picture (24 seconds).
+> 2. **Step through [Inside steadyflow](docs/explainer.html)**, an interactive walk through seven scenarios: a delivery, a worker crash, a frozen worker, retries and the dead letter, the circuit breaker, a saga and tenant fairness. Each step shows the real table rows, lease tokens and SQL, and names the ADRs and classes behind it. GitHub shows HTML files as source, so download the file and open it in a browser. It is a scripted model and doesn't connect to a running system.
+> 3. **Run it yourself** with [Running locally](#running-locally).
+
 **Status: complete. Every Must, Should and Could requirement is built except self-service signup, which is future work along with encrypted signing secrets. Phases 0 to 3 are done (milestones M0 to M8, see [Roadmap](#roadmap)). On the final code (commit 73123aa) the full chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12, plus the invariant checker's self-test) passed 3 of 3 consecutive runs, recorded by `chaos/run-suite.sh` in `chaos/results/20261203T143343Z/summary.md`. The load tests' numbers, measured on one laptop, are under [Measured results](#measured-results). This is a portfolio project: it is not production-ready, and the gaps are listed under [Security](#security) and in the requirements' non-goals.**
 
 What it does:
@@ -398,6 +411,7 @@ Known limitations:
 
 ## Documentation
 
+- [Inside steadyflow](docs/explainer.html), the place to start: a step-by-step visual model of the main scenarios (a delivery, a worker crash, a frozen worker, retries, the circuit breaker, a saga and tenant fairness), showing the real table rows, tokens and SQL. Open the file in a browser; it is a scripted model and doesn't connect to a running system.
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
 - [Architecture decision records](docs/adr/) (0002 to 0033 accepted)
