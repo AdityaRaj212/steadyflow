@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
@@ -17,10 +18,12 @@ import dev.adityaraj.steadyflow.engine.Lease;
 import dev.adityaraj.steadyflow.engine.StepProcessor;
 import dev.adityaraj.steadyflow.engine.WorkflowEngine;
 import dev.adityaraj.steadyflow.engine.api.Decision;
+import dev.adityaraj.steadyflow.engine.api.RetryPolicy;
 import dev.adityaraj.steadyflow.engine.api.StepHandler;
 import dev.adityaraj.steadyflow.engine.api.StepDefinition;
 import dev.adityaraj.steadyflow.engine.api.StepResult;
 import dev.adityaraj.steadyflow.engine.api.StepStatus;
+import dev.adityaraj.steadyflow.engine.api.TaskKind;
 import dev.adityaraj.steadyflow.engine.api.WorkflowDefinition;
 import dev.adityaraj.steadyflow.engine.api.WorkflowRegistry;
 import dev.adityaraj.steadyflow.engine.api.WorkflowStatus;
@@ -133,6 +136,53 @@ class WorkerIT {
         long gap = runs.get(1)[0] - runs.get(0)[1];
         assertThat(Duration.ofNanos(gap)).as("from the first step's end to the second's start")
                 .isLessThan(Duration.ofMillis(500));
+    }
+
+    @Test
+    void runningWorkersCompensateSagasIncludingAnUndoThatIsRetried() throws Exception {
+        // F-15 end to end with real workers: polling, heartbeats and backoff. Each undo fails once, then succeeds.
+        Map<UUID, List<String>> events = new ConcurrentHashMap<>();
+        Set<UUID> undoFailedOnce = ConcurrentHashMap.newKeySet();
+        RetryPolicy fast = EngineTestDatabase.SETTINGS.defaultRetryPolicy();
+        WorkflowRegistry registry = new WorkflowRegistry(List.of(new WorkflowDefinition("saga", List.of(
+                step("reserve", c -> {
+                    events.computeIfAbsent(c.workflowId(), k -> new CopyOnWriteArrayList<>()).add("reserve");
+                    return StepResult.completed("{\"booking\": \"b-1\"}");
+                }).withCompensation(c -> {
+                    if (undoFailedOnce.add(c.workflowId())) {
+                        return StepResult.retry("cancel API 503");
+                    }
+                    events.get(c.workflowId()).add("cancel " + c.stepOutput().orElseThrow());
+                    return StepResult.completed(null);
+                }, fast, Duration.ofSeconds(5)),
+                step("charge", c -> {
+                    events.get(c.workflowId()).add("declined");
+                    return StepResult.fail("card declined");
+                })))));
+        WorkflowEngine engine = db.engine(registry);
+        Worker w1 = worker(registry, "w1", ConcurrentHashMap.newKeySet());
+        Worker w2 = worker(registry, "w2", ConcurrentHashMap.newKeySet());
+        UUID[] ids = new UUID[10];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = engine.start("saga", "k" + i, "tenant-" + (i % 3), "{}").workflowId();
+        }
+        w1.start();
+        w2.start();
+        try {
+            awaitAllTerminal(engine, ids, Duration.ofSeconds(30));
+        } finally {
+            w1.stop();
+            w2.stop();
+        }
+
+        for (UUID id : ids) {
+            WorkflowView view = engine.inspect(id).orElseThrow();
+            assertThat(view.status()).isEqualTo(WorkflowStatus.COMPENSATED);
+            assertThat(events.get(id)).containsExactly("reserve", "declined", "cancel {\"booking\": \"b-1\"}");
+            assertThat(view.steps().getFirst().attempts()).filteredOn(a -> a.kind() == TaskKind.COMPENSATE)
+                    .extracting(a -> a.outcome().orElse(null)).containsExactly("RETRY", "COMPLETED");
+        }
+        assertThat(db.jdbc.sql("SELECT count(*) FROM engine.task").query(Long.class).single()).isZero();
     }
 
     @Test

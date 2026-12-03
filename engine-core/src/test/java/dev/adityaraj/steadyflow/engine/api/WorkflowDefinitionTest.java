@@ -38,6 +38,19 @@ class WorkflowDefinitionTest {
     }
 
     @Test
+    void findsTheNearestEarlierStepWithACompensation() {
+        StepDefinition undoable = step("b").withCompensation(c -> StepResult.completed(null), RETRY, Duration.ofSeconds(5));
+        WorkflowDefinition definition = new WorkflowDefinition("w", List.of(
+                step("a").withCompensation(c -> StepResult.completed(null), RETRY, Duration.ofSeconds(5)),
+                undoable, step("c"), step("d")));
+
+        assertThat(definition.lastCompensableBefore(3)).as("c has none, so b").hasValue(1);
+        assertThat(definition.lastCompensableBefore(1)).hasValue(0);
+        assertThat(definition.lastCompensableBefore(0)).as("nothing before the first step").isEmpty();
+        assertThat(new WorkflowDefinition("plain", List.of(step("a"), step("b"))).lastCompensableBefore(1)).isEmpty();
+    }
+
+    @Test
     void registryRejectsATypeRegisteredTwice() {
         WorkflowDefinition w = new WorkflowDefinition("w", List.of(step("a")));
         assertThatThrownBy(() -> new WorkflowRegistry(List.of(w, w)))

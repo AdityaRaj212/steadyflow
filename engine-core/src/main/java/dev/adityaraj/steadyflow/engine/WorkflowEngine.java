@@ -10,12 +10,12 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import dev.adityaraj.steadyflow.engine.api.StepStatus;
+import dev.adityaraj.steadyflow.engine.api.TaskKind;
 import dev.adityaraj.steadyflow.engine.api.WorkflowDefinition;
 import dev.adityaraj.steadyflow.engine.api.WorkflowRegistry;
 import dev.adityaraj.steadyflow.engine.api.WorkflowStatus;
 import dev.adityaraj.steadyflow.engine.api.WorkflowView;
 import dev.adityaraj.steadyflow.engine.internal.StepRepository;
-import dev.adityaraj.steadyflow.engine.internal.TaskKind;
 import dev.adityaraj.steadyflow.engine.internal.TaskRepository;
 import dev.adityaraj.steadyflow.engine.internal.WorkflowRepository;
 import org.apache.commons.logging.Log;
@@ -98,6 +98,9 @@ public class WorkflowEngine {
      * Requeues a dead-lettered run (F-5, design.md section 5.4): back to RUNNING, with a new task for the step
      * that failed. The step gets a fresh retry budget, while attempt numbers carry on from where they stopped.
      *
+     * <p>A run dead-lettered because a compensation failed (ADR 0032) goes back to COMPENSATING instead, with a new
+     * compensation task for that step: the steps already undone aren't undone again, and no step runs again.
+     *
      * <p>Joins the caller's transaction if one is open, like {@link #start}, so a caller can reset its own
      * rows atomically. Requeueing twice is safe: the second call finds the run RUNNING and changes nothing.
      */
@@ -107,17 +110,22 @@ public class WorkflowEngine {
             if (found.isEmpty()) {
                 return RequeueResult.NOT_FOUND;
             }
-            // Conditional on the current status, so concurrent requeues serialise on the row and only one wins.
-            if (!workflows.transition(workflowId, WorkflowStatus.DEAD_LETTERED, WorkflowStatus.RUNNING)) {
-                return RequeueResult.NOT_DEAD_LETTERED;
-            }
             WorkflowRepository.WorkflowRow run = found.get();
             int step = run.currentStep();
-            int lastAttempt = steps.lastAttempt(workflowId, step);
-            steps.setStatus(workflowId, step, StepStatus.PENDING);
-            tasks.insertRequeued(workflowId, step, TaskKind.EXECUTE, run.partitionKey(), lastAttempt);
+            // The step row says whether the run stopped on a step or on a compensation. Only a requeue changes it
+            // while the run is dead-lettered, and a concurrent requeue loses the transition below.
+            boolean compensation = steps.status(workflowId, step).orElse(null) == StepStatus.COMPENSATION_FAILED;
+            WorkflowStatus resumed = compensation ? WorkflowStatus.COMPENSATING : WorkflowStatus.RUNNING;
+            // Conditional on the current status, so concurrent requeues serialise on the row and only one wins.
+            if (!workflows.transition(workflowId, WorkflowStatus.DEAD_LETTERED, resumed)) {
+                return RequeueResult.NOT_DEAD_LETTERED;
+            }
+            TaskKind kind = compensation ? TaskKind.COMPENSATE : TaskKind.EXECUTE;
+            int lastAttempt = steps.lastAttempt(workflowId, step, kind);
+            steps.setStatus(workflowId, step, compensation ? StepStatus.COMPENSATING : StepStatus.PENDING);
+            tasks.insertRequeued(workflowId, step, kind, run.partitionKey(), lastAttempt);
             log.info("workflow requeued: workflow=" + workflowId + " type=" + run.workflowType() + " step=" + step
-                    + " lastAttempt=" + lastAttempt);
+                    + " kind=" + kind + " lastAttempt=" + lastAttempt);
             return RequeueResult.REQUEUED;
         });
     }
@@ -127,7 +135,7 @@ public class WorkflowEngine {
             Map<Integer, List<WorkflowView.AttemptView>> attemptsByStep = steps.attempts(workflowId).stream()
                     .collect(Collectors.groupingBy(StepRepository.AttemptRow::stepIndex,
                             Collectors.mapping(a -> new WorkflowView.AttemptView(
-                                    a.attempt(), a.workerId(), a.outcome(), a.error(),
+                                    a.kind(), a.attempt(), a.workerId(), a.outcome(), a.error(),
                                     a.startedAt().toInstant(), a.finishedAt().map(t -> t.toInstant())), Collectors.toList())));
             List<WorkflowView.StepView> stepViews = new ArrayList<>();
             for (StepRepository.StepRow row : steps.steps(workflowId)) {

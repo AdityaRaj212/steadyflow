@@ -14,8 +14,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import dev.adityaraj.steadyflow.engine.api.TaskKind;
 import dev.adityaraj.steadyflow.engine.internal.ClaimedTask;
-import dev.adityaraj.steadyflow.engine.internal.TaskKind;
 import dev.adityaraj.steadyflow.engine.testing.EngineTestDatabase;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;

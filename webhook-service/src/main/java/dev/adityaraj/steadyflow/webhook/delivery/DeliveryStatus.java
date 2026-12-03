@@ -13,6 +13,9 @@ public enum DeliveryStatus {
             case DEAD_LETTERED -> DEAD_LETTERED;
             // A Defer carries no hook, so no hook is ever told DEFERRED.
             case DEFERRED -> throw new IllegalArgumentException("no delivery status follows a deferral");
+            // The delivery workflow declares no compensation, so its steps are never compensated (ADR 0032).
+            case COMPENSATING, COMPENSATED -> throw new IllegalArgumentException(
+                    "the delivery workflow has no compensation, but a hook was told " + decision);
         };
     }
 }

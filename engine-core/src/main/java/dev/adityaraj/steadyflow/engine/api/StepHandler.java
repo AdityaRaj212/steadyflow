@@ -19,8 +19,8 @@ public interface StepHandler {
     StepResult execute(StepContext context) throws Exception;
 
     /**
-     * Called when the engine dead-letters this step without a result from the handler: the retry limit is
-     * used up and the last attempt reported nothing. Either every attempt's worker crashed or lost its lease
+     * Called when this step fails permanently without a result from the handler: the retry limit is used up and
+     * the last attempt reported nothing. The engine then dead-letters the run, or starts compensating it (ADR 0032). Either every attempt's worker crashed or lost its lease
      * (S-11), or the last attempt timed out and the handler gave no result within the interrupt grace (ADR 0023).
      * A handler's own hooks never run in that case, so this is where a caller keeps its own tables in step.
      *

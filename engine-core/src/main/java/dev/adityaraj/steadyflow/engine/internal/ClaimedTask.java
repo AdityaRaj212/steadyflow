@@ -3,6 +3,8 @@ package dev.adityaraj.steadyflow.engine.internal;
 import java.time.Duration;
 import java.util.UUID;
 
+import dev.adityaraj.steadyflow.engine.api.TaskKind;
+
 /**
  * A task this worker has leased. {@code leaseToken} is the fencing token: every later write about this
  * task must match it, or the lease was lost (ADR 0004).

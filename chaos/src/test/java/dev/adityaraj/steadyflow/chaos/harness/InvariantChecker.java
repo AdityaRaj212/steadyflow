@@ -147,13 +147,14 @@ public final class InvariantChecker {
     private Result recordedOnce(Connection db) throws SQLException {
         long twiceCompleted = count(db, """
                 SELECT count(*) FROM (SELECT 1 FROM engine.step_attempt WHERE outcome = 'COMPLETED'
-                                      GROUP BY workflow_id, step_index HAVING count(*) > 1) x
+                                      GROUP BY workflow_id, step_index, kind HAVING count(*) > 1) x
                 """);
         long completedWithoutOne = count(db, """
                 SELECT count(*) FROM engine.step_run s
                 WHERE  s.status = 'COMPLETED'
                   AND  (SELECT count(*) FROM engine.step_attempt a
-                        WHERE a.workflow_id = s.workflow_id AND a.step_index = s.step_index AND a.outcome = 'COMPLETED') <> 1
+                        WHERE a.workflow_id = s.workflow_id AND a.step_index = s.step_index AND a.kind = 'EXECUTE'
+                          AND a.outcome = 'COMPLETED') <> 1
                 """);
         long twiceSucceeded = count(db, """
                 SELECT count(*) FROM (SELECT 1 FROM webhook.delivery_attempt WHERE http_status BETWEEN 200 AND 299
@@ -170,7 +171,7 @@ public final class InvariantChecker {
         long lateWrites = count(db, """
                 SELECT count(*) FROM engine.step_attempt a
                 JOIN   engine.step_attempt b ON b.workflow_id = a.workflow_id AND b.step_index = a.step_index
-                                            AND b.attempt > a.attempt
+                                            AND b.kind = a.kind AND b.attempt > a.attempt
                 WHERE  a.finished_at > b.started_at
                 """);
         boolean passed = twiceCompleted == 0 && completedWithoutOne == 0 && twiceSucceeded == 0 && disagree == 0

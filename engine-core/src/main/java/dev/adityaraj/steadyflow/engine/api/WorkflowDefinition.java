@@ -2,6 +2,7 @@ package dev.adityaraj.steadyflow.engine.api;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.OptionalInt;
 import java.util.Set;
 
 /**
@@ -34,5 +35,18 @@ public record WorkflowDefinition(String type, List<StepDefinition> steps) {
 
     public boolean isLastStep(int index) {
         return index == steps.size() - 1;
+    }
+
+    /**
+     * The nearest step before {@code index} that has a compensation, or empty if none does. Steps run one at a
+     * time, so while step {@code index} runs or is being undone, every step before it has completed.
+     */
+    public OptionalInt lastCompensableBefore(int index) {
+        for (int i = index - 1; i >= 0; i--) {
+            if (steps.get(i).compensation().isPresent()) {
+                return OptionalInt.of(i);
+            }
+        }
+        return OptionalInt.empty();
     }
 }

@@ -4,25 +4,30 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import dev.adityaraj.steadyflow.engine.api.Compensation;
+import dev.adityaraj.steadyflow.engine.api.CompensationContext;
 import dev.adityaraj.steadyflow.engine.api.CompletionHook;
 import dev.adityaraj.steadyflow.engine.api.Decision;
 import dev.adityaraj.steadyflow.engine.api.EngineSettings;
+import dev.adityaraj.steadyflow.engine.api.RetryPolicy;
 import dev.adityaraj.steadyflow.engine.api.StepContext;
 import dev.adityaraj.steadyflow.engine.api.StepDefinition;
 import dev.adityaraj.steadyflow.engine.api.StepResult;
 import dev.adityaraj.steadyflow.engine.api.StepStatus;
+import dev.adityaraj.steadyflow.engine.api.TaskKind;
 import dev.adityaraj.steadyflow.engine.api.WorkflowDefinition;
 import dev.adityaraj.steadyflow.engine.api.WorkflowRegistry;
 import dev.adityaraj.steadyflow.engine.api.WorkflowStatus;
 import dev.adityaraj.steadyflow.engine.internal.ClaimedTask;
 import dev.adityaraj.steadyflow.engine.internal.StepRepository;
-import dev.adityaraj.steadyflow.engine.internal.TaskKind;
 import dev.adityaraj.steadyflow.engine.internal.TaskRepository;
 import dev.adityaraj.steadyflow.engine.internal.WorkflowRepository;
 import org.apache.commons.logging.Log;
@@ -31,17 +36,22 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Runs one claimed task: two short transactions around the handler, never one across it
- * (design.md section 5.3).
+ * (design.md section 5.3). A task runs a step, or the compensation of a completed step (sagas, ADR 0032); both go
+ * through the same claim, lease, fencing, timeout and retries, each with its own handler and limits.
  *
  * <ol>
  *   <li>T2: check the lease, record that the attempt started, and load what the handler needs. If the retry
- *       limit was already used up by attempts that never reported back, dead-letter here instead (S-11).</li>
+ *       limit was already used up by attempts that never reported back, fail it here instead (S-11).</li>
  *   <li>Run the handler on its own virtual thread, with no transaction open, and wait for whichever comes
- *       first: its result, the step's execution timeout, or a stop signal from the worker ({@link Lease}).
+ *       first: its result, the execution timeout, or a stop signal from the worker ({@link Lease}).
  *       After a timeout, the interrupted handler gets a short grace to return its own result (ADR 0023).</li>
  *   <li>T3: fenced on the lease token, record the result, schedule what comes next, run the hook. If the
  *       database is unavailable, T3 is retried until the lease would have expired (S-7).</li>
  * </ol>
+ *
+ * <p>A step that fails permanently starts compensating the run if an earlier step has a compensation, newest
+ * first, in the same transaction that records the failure; otherwise the run is dead-lettered. A compensation that
+ * fails permanently dead-letters the run half undone, for a human (ADR 0007).
  *
  * <p>Every write in T3 is conditional on still holding the lease. If the token no longer matches,
  * {@link LeaseLostException} rolls the whole transaction back and the result is discarded.
@@ -50,12 +60,20 @@ public class StepProcessor {
 
     private static final Log log = LogFactory.getLog(StepProcessor.class);
 
-    /** What T2 decided: run the handler, or the step was dead-lettered without running it. */
+    /**
+     * What one claim runs: the step, or its compensation, with that one's own retry policy and timeout.
+     * {@code onAttemptsExhaustedWithoutResult} is the step handler's callback, or nothing for a compensation.
+     */
+    private record Work(String name, RetryPolicy retryPolicy, Duration executionTimeout, Callable<StepResult> body,
+                        Runnable onAttemptsExhaustedWithoutResult) {
+    }
+
+    /** What T2 decided: run the handler, or the attempts were used up and the failure was recorded. */
     private sealed interface Begin {
-        record Run(StepContext context, WorkflowDefinition definition, StepDefinition step) implements Begin {
+        record Run(WorkflowDefinition definition, Work work) implements Begin {
         }
 
-        record Exhausted() implements Begin {
+        record Exhausted(Decision decision) implements Begin {
         }
     }
 
@@ -111,9 +129,6 @@ public class StepProcessor {
 
     private Optional<Decision> run(Lease lease) {
         ClaimedTask task = lease.task();
-        if (task.kind() != TaskKind.EXECUTE) {
-            throw new UnsupportedOperationException("task kind " + task.kind() + " is not supported until sagas are built");
-        }
         Begin begin;
         try {
             begin = transaction.execute(status -> beginAttempt(task));
@@ -129,12 +144,12 @@ public class StepProcessor {
             log.warn("could not start step, database unavailable: " + describe(task), e);
             return Optional.empty();
         }
-        if (begin instanceof Begin.Exhausted) {
-            return Optional.of(Decision.DEAD_LETTERED);
+        if (begin instanceof Begin.Exhausted exhausted) {
+            return Optional.of(exhausted.decision());
         }
         Begin.Run run = (Begin.Run) begin;
 
-        switch (runHandler(run.step(), run.context(), lease)) {
+        switch (runHandler(run.work(), task, lease)) {
             case Outcome.Finished finished -> {
                 return recordUntilLeaseExpires(lease, run, finished);
             }
@@ -156,25 +171,45 @@ public class StepProcessor {
                 .orElseThrow(() -> new IllegalStateException("task " + task.id() + " refers to missing workflow " + task.workflowId()));
         WorkflowDefinition definition = registry.get(workflow.workflowType());
         StepDefinition step = definition.step(task.stepIndex());
+        Work work = switch (task.kind()) {
+            case EXECUTE -> execution(task, workflow, step);
+            case COMPENSATE -> compensation(task, workflow, step);
+        };
+
+        // Every claim counts as an attempt, so work whose worker dies every time still reaches its limit (S-11).
+        if (task.attemptsUsed() > work.retryPolicy().maxAttempts()) {
+            String error = "attempts exhausted: the last attempt never reported a result (its worker crashed or lost its lease)";
+            requireDelete(task);
+            Decision decision = failPermanently(task, definition, error);
+            work.onAttemptsExhaustedWithoutResult().run();
+            return new Begin.Exhausted(decision);
+        }
+
+        steps.startAttempt(task.workflowId(), task.stepIndex(), task.kind(), task.attempt(), workerId);
+        steps.setStatus(task.workflowId(), task.stepIndex(), runningStatus(task.kind()));
+        log.info(label(task) + " started: " + describe(task) + " type=" + workflow.workflowType());
+        return new Begin.Run(definition, work);
+    }
+
+    private Work execution(ClaimedTask task, WorkflowRepository.WorkflowRow workflow, StepDefinition step) {
         List<Optional<String>> outputs = steps.outputsBefore(task.workflowId(), task.stepIndex());
         StepContext context = new StepContext(workflow.id(), workflow.workflowType(), task.stepIndex(), task.attempt(),
                 workflow.input(), outputs);
+        return new Work(step.name(), step.retryPolicy(), step.executionTimeout(), () -> step.handler().execute(context),
+                () -> step.handler().onAttemptsExhaustedWithoutResult(context));
+    }
 
-        // Every claim counts as an attempt, so a step whose worker dies every time still reaches its limit (S-11).
-        if (task.attemptsUsed() > step.retryPolicy().maxAttempts()) {
-            String error = "attempts exhausted: the last attempt never reported a result (its worker crashed or lost its lease)";
-            requireDelete(task);
-            steps.recordError(task.workflowId(), task.stepIndex(), StepStatus.FAILED, error);
-            workflows.setStatus(task.workflowId(), WorkflowStatus.DEAD_LETTERED);
-            step.handler().onAttemptsExhaustedWithoutResult(context);
-            log.warn("workflow dead-lettered: " + describe(task) + " error=" + error);
-            return new Begin.Exhausted();
-        }
-
-        steps.startAttempt(task.workflowId(), task.stepIndex(), task.attempt(), workerId);
-        steps.setStatus(task.workflowId(), task.stepIndex(), StepStatus.RUNNING);
-        log.info("step started: " + describe(task) + " type=" + workflow.workflowType());
-        return new Begin.Run(context, definition, step);
+    private Work compensation(ClaimedTask task, WorkflowRepository.WorkflowRow workflow, StepDefinition step) {
+        Compensation compensation = step.compensation().orElseThrow(() -> new IllegalStateException(
+                "task " + task.id() + " compensates step '" + step.name() + "' of workflow type "
+                        + workflow.workflowType() + ", which has no compensation"));
+        // Its own step's output too: that is usually what the undo needs, such as the booking to cancel.
+        List<Optional<String>> outputs = steps.outputsBefore(task.workflowId(), task.stepIndex() + 1);
+        CompensationContext context = new CompensationContext(workflow.id(), workflow.workflowType(), task.stepIndex(),
+                task.attempt(), workflow.input(), outputs);
+        return new Work(step.name() + " (compensation)", compensation.retryPolicy(), compensation.executionTimeout(),
+                () -> compensation.handler().compensate(context), () -> {
+                });
     }
 
     /**
@@ -182,23 +217,24 @@ public class StepProcessor {
      * timeout, or the lease's stop signal. On timeout or stop the handler's thread is interrupted. A handler
      * that ignores interrupts keeps running, but nothing it returns is recorded.
      */
-    private Outcome runHandler(StepDefinition step, StepContext context, Lease lease) {
+    private Outcome runHandler(Work work, ClaimedTask task, Lease lease) {
         CompletableFuture<StepResult> result = new CompletableFuture<>();
         Thread handlerThread = Thread.ofVirtual()
-                .name("steadyflow-handler-" + context.workflowId() + "-" + context.stepIndex())
+                .name("steadyflow-handler-" + task.workflowId() + "-" + task.stepIndex()
+                        + (task.kind() == TaskKind.COMPENSATE ? "-compensate" : ""))
                 .start(() -> {
                     try {
-                        result.complete(step.handler().execute(context));
+                        result.complete(work.body().call());
                     } catch (Throwable t) {
                         result.completeExceptionally(t);
                     }
                 });
         try {
             CompletableFuture.anyOf(result, lease.stopSignal())
-                    .get(step.executionTimeout().toNanos(), TimeUnit.NANOSECONDS);
+                    .get(work.executionTimeout().toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
             handlerThread.interrupt();
-            return afterTimeout(result, step, context);
+            return afterTimeout(result, work, task);
         } catch (ExecutionException e) {
             // The handler threw; resultOf turns that into a Retry below.
         } catch (InterruptedException e) {
@@ -208,7 +244,7 @@ public class StepProcessor {
         }
         if (result.isDone()) {
             // A result that arrived together with a stop signal still counts: it is recorded, fenced as usual.
-            return new Outcome.Finished(resultOf(result, step, context), true);
+            return new Outcome.Finished(resultOf(result, work, task), true);
         }
         handlerThread.interrupt();
         return new Outcome.Stopped(lease.stopSignal().join());
@@ -220,8 +256,8 @@ public class StepProcessor {
      * as its error, since the engine knows why the attempt ended; any other result is recorded as returned.
      * If the handler throws or doesn't return in time, the engine records a bare timeout.
      */
-    private Outcome.Finished afterTimeout(CompletableFuture<StepResult> result, StepDefinition step, StepContext context) {
-        String error = "step timed out after " + step.executionTimeout();
+    private Outcome.Finished afterTimeout(CompletableFuture<StepResult> result, Work work, ClaimedTask task) {
+        String error = label(task) + " timed out after " + work.executionTimeout();
         StepResult returned;
         try {
             returned = result.get(settings.interruptGrace().toNanos(), TimeUnit.NANOSECONDS);
@@ -231,8 +267,7 @@ public class StepProcessor {
             Thread.currentThread().interrupt();
             returned = null;
         }
-        log.warn("step timed out: workflow=" + context.workflowId() + " step=" + context.stepIndex()
-                + " attempt=" + context.attempt() + " timeout=" + step.executionTimeout()
+        log.warn(label(task) + " timed out: " + describe(task) + " timeout=" + work.executionTimeout()
                 + " handlerResult=" + (returned == null ? "none" : returned.getClass().getSimpleName()));
         return switch (returned) {
             case null -> new Outcome.Finished(StepResult.retry(error), false);
@@ -241,15 +276,14 @@ public class StepProcessor {
         };
     }
 
-    private StepResult resultOf(CompletableFuture<StepResult> result, StepDefinition step, StepContext context) {
+    private StepResult resultOf(CompletableFuture<StepResult> result, Work work, ClaimedTask task) {
         try {
             StepResult value = result.join();
-            return value != null ? value : StepResult.fail("handler for step '" + step.name() + "' returned null");
+            return value != null ? value : StepResult.fail("handler for '" + work.name() + "' returned null");
         } catch (CompletionException e) {
             // Any exception counts as a transient failure (design.md section 5.1).
             Throwable cause = e.getCause();
-            log.warn("step threw: workflow=" + context.workflowId() + " step=" + context.stepIndex()
-                    + " attempt=" + context.attempt(), cause);
+            log.warn(label(task) + " threw: " + describe(task), cause);
             return StepResult.retry(cause.getClass().getName() + ": " + cause.getMessage());
         }
     }
@@ -291,58 +325,79 @@ public class StepProcessor {
 
     private Decision record(ClaimedTask task, Begin.Run run, Outcome.Finished finished) {
         WorkflowDefinition definition = run.definition();
-        StepDefinition step = run.step();
+        Work work = run.work();
         return switch (finished.result()) {
             case StepResult.Completed completed -> {
                 requireDelete(task);
-                steps.finishAttempt(task.workflowId(), task.stepIndex(), task.attempt(), "COMPLETED", null);
-                steps.complete(task.workflowId(), task.stepIndex(), completed.output());
-                if (definition.isLastStep(task.stepIndex())) {
-                    workflows.setStatus(task.workflowId(), WorkflowStatus.COMPLETED);
-                    log.info("workflow completed: " + describe(task));
-                } else {
-                    int next = task.stepIndex() + 1;
-                    steps.insertPending(task.workflowId(), next);
-                    // A delayed step (F-11) is the same insert with a later run_at, in this same transaction: the
-                    // timer exists if and only if this step's result commits.
-                    Duration delay = definition.step(next).delay();
-                    tasks.insert(task.workflowId(), next, TaskKind.EXECUTE, task.partitionKey(), delay);
-                    workflows.advance(task.workflowId(), next);
-                    log.info("step completed: " + describe(task) + " next=" + next
-                            + (delay.isZero() ? "" : " nextDelay=" + delay));
-                }
-                yield finish(completed.hook(), Decision.COMPLETED);
+                steps.finishAttempt(task.workflowId(), task.stepIndex(), task.kind(), task.attempt(), "COMPLETED", null);
+                Decision decision = switch (task.kind()) {
+                    case EXECUTE -> stepCompleted(task, definition, completed.output());
+                    case COMPENSATE -> compensationCompleted(task, definition);
+                };
+                yield finish(completed.hook(), decision);
             }
             case StepResult.Retry retry -> {
-                if (task.attemptsUsed() >= step.retryPolicy().maxAttempts()) {
-                    Decision decision = deadLetter(task, "RETRY", retry.error() + " (attempts exhausted)", retry.hook());
+                if (task.attemptsUsed() >= work.retryPolicy().maxAttempts()) {
+                    Decision decision = permanentFailure(task, definition, "RETRY", retry.error() + " (attempts exhausted)", retry.hook());
                     if (!finished.fromHandler()) {
                         // The last attempt timed out with no result, so none of the handler's hooks ran (ADR 0023).
-                        step.handler().onAttemptsExhaustedWithoutResult(run.context());
+                        work.onAttemptsExhaustedWithoutResult().run();
                     }
                     yield decision;
                 }
-                Duration delay = backoff.delayAfter(step.retryPolicy(), task.attemptsUsed());
+                Duration delay = backoff.delayAfter(work.retryPolicy(), task.attemptsUsed());
                 if (!tasks.rescheduleFenced(task.id(), task.leaseToken(), delay)) {
                     throw new LeaseLostException(task.id(), task.leaseToken());
                 }
-                steps.finishAttempt(task.workflowId(), task.stepIndex(), task.attempt(), "RETRY", retry.error());
-                steps.recordError(task.workflowId(), task.stepIndex(), StepStatus.PENDING, retry.error());
-                log.info("step retry scheduled: " + describe(task) + " delay=" + delay + " error=" + retry.error());
+                steps.finishAttempt(task.workflowId(), task.stepIndex(), task.kind(), task.attempt(), "RETRY", retry.error());
+                steps.recordError(task.workflowId(), task.stepIndex(), waitingStatus(task.kind()), retry.error());
+                log.info(label(task) + " retry scheduled: " + describe(task) + " delay=" + delay + " error=" + retry.error());
                 yield finish(retry.hook(), Decision.RETRY_SCHEDULED);
             }
-            case StepResult.Fail fail -> deadLetter(task, "FAILED", fail.error(), fail.hook());
+            case StepResult.Fail fail -> permanentFailure(task, definition, "FAILED", fail.error(), fail.hook());
             case StepResult.Defer defer -> {
                 // "Not now, and not a failure": give the attempt back and leave no attempt row (ADR 0004).
                 if (!tasks.returnUncountedFenced(task.id(), task.leaseToken(), defer.until().orElse(null))) {
                     throw new LeaseLostException(task.id(), task.leaseToken());
                 }
-                steps.deleteAttempt(task.workflowId(), task.stepIndex(), task.attempt());
-                steps.setStatus(task.workflowId(), task.stepIndex(), StepStatus.PENDING);
-                log.info("step deferred: " + describe(task) + " until=" + defer.until().map(Instant::toString).orElse("now"));
+                steps.deleteAttempt(task.workflowId(), task.stepIndex(), task.kind(), task.attempt());
+                steps.setStatus(task.workflowId(), task.stepIndex(), waitingStatus(task.kind()));
+                log.info(label(task) + " deferred: " + describe(task) + " until=" + defer.until().map(Instant::toString).orElse("now"));
                 yield Decision.DEFERRED;
             }
         };
+    }
+
+    private Decision stepCompleted(ClaimedTask task, WorkflowDefinition definition, String output) {
+        steps.complete(task.workflowId(), task.stepIndex(), output);
+        if (definition.isLastStep(task.stepIndex())) {
+            workflows.setStatus(task.workflowId(), WorkflowStatus.COMPLETED);
+            log.info("workflow completed: " + describe(task));
+            return Decision.COMPLETED;
+        }
+        int next = task.stepIndex() + 1;
+        steps.insertPending(task.workflowId(), next);
+        // A delayed step (F-11) is the same insert with a later run_at, in this same transaction: the
+        // timer exists if and only if this step's result commits.
+        Duration delay = definition.step(next).delay();
+        tasks.insert(task.workflowId(), next, TaskKind.EXECUTE, task.partitionKey(), delay);
+        workflows.advance(task.workflowId(), next);
+        log.info("step completed: " + describe(task) + " next=" + next + (delay.isZero() ? "" : " nextDelay=" + delay));
+        return Decision.COMPLETED;
+    }
+
+    /** ADR 0032: undo the next earlier step that has a compensation, or, if none is left, the run is compensated. */
+    private Decision compensationCompleted(ClaimedTask task, WorkflowDefinition definition) {
+        steps.compensated(task.workflowId(), task.stepIndex());
+        OptionalInt previous = definition.lastCompensableBefore(task.stepIndex());
+        if (previous.isPresent()) {
+            scheduleCompensation(task, previous.getAsInt());
+            log.info("compensation completed: " + describe(task) + " next=" + previous.getAsInt());
+        } else {
+            workflows.setStatus(task.workflowId(), WorkflowStatus.COMPENSATED);
+            log.info("workflow compensated: " + describe(task));
+        }
+        return Decision.COMPENSATED;
     }
 
     /** Shutdown (S-6): give the task back at once, without counting the attempt this claim used. */
@@ -352,8 +407,8 @@ public class StepProcessor {
                 if (!tasks.returnUncountedFenced(task.id(), task.leaseToken(), null)) {
                     return false;
                 }
-                steps.deleteAttempt(task.workflowId(), task.stepIndex(), task.attempt());
-                steps.setStatus(task.workflowId(), task.stepIndex(), StepStatus.PENDING);
+                steps.deleteAttempt(task.workflowId(), task.stepIndex(), task.kind(), task.attempt());
+                steps.setStatus(task.workflowId(), task.stepIndex(), waitingStatus(task.kind()));
                 return true;
             }));
             if (returned) {
@@ -367,13 +422,58 @@ public class StepProcessor {
         }
     }
 
-    private Decision deadLetter(ClaimedTask task, String outcome, String error, Optional<CompletionHook> hook) {
+    private Decision permanentFailure(ClaimedTask task, WorkflowDefinition definition, String outcome, String error,
+                                      Optional<CompletionHook> hook) {
         requireDelete(task);
-        steps.finishAttempt(task.workflowId(), task.stepIndex(), task.attempt(), outcome, error);
+        steps.finishAttempt(task.workflowId(), task.stepIndex(), task.kind(), task.attempt(), outcome, error);
+        return finish(hook, failPermanently(task, definition, error));
+    }
+
+    /**
+     * Records a permanent failure; the task is already deleted. A step's failure starts compensating the run if an
+     * earlier step has a compensation (ADR 0032), or dead-letters it. A compensation's failure dead-letters the run
+     * half undone, and marks the step so that requeue resumes compensating there.
+     */
+    private Decision failPermanently(ClaimedTask task, WorkflowDefinition definition, String error) {
+        if (task.kind() == TaskKind.COMPENSATE) {
+            steps.recordError(task.workflowId(), task.stepIndex(), StepStatus.COMPENSATION_FAILED, error);
+            workflows.setStatus(task.workflowId(), WorkflowStatus.DEAD_LETTERED);
+            log.warn("compensation failed, workflow dead-lettered half undone: " + describe(task) + " error=" + error);
+            return Decision.DEAD_LETTERED;
+        }
         steps.recordError(task.workflowId(), task.stepIndex(), StepStatus.FAILED, error);
-        workflows.setStatus(task.workflowId(), WorkflowStatus.DEAD_LETTERED);
-        log.warn("workflow dead-lettered: " + describe(task) + " error=" + error);
-        return finish(hook, Decision.DEAD_LETTERED);
+        OptionalInt previous = definition.lastCompensableBefore(task.stepIndex());
+        if (previous.isEmpty()) {
+            workflows.setStatus(task.workflowId(), WorkflowStatus.DEAD_LETTERED);
+            log.warn("workflow dead-lettered: " + describe(task) + " error=" + error);
+            return Decision.DEAD_LETTERED;
+        }
+        // The failed step itself isn't undone: it didn't complete (ADR 0007).
+        workflows.setStatus(task.workflowId(), WorkflowStatus.COMPENSATING);
+        scheduleCompensation(task, previous.getAsInt());
+        log.warn("step failed, workflow compensating: " + describe(task) + " compensateFrom=" + previous.getAsInt()
+                + " error=" + error);
+        return Decision.COMPENSATING;
+    }
+
+    /** Due at once: a step's delay doesn't apply to its undo. The caller has deleted this run's current task. */
+    private void scheduleCompensation(ClaimedTask task, int stepIndex) {
+        steps.setStatus(task.workflowId(), stepIndex, StepStatus.COMPENSATING);
+        tasks.insert(task.workflowId(), stepIndex, TaskKind.COMPENSATE, task.partitionKey());
+        workflows.advance(task.workflowId(), stepIndex);
+    }
+
+    private static StepStatus runningStatus(TaskKind kind) {
+        return kind == TaskKind.EXECUTE ? StepStatus.RUNNING : StepStatus.COMPENSATING;
+    }
+
+    /** The status while a task waits for its next attempt: a retry, a Defer, or a shutdown. */
+    private static StepStatus waitingStatus(TaskKind kind) {
+        return kind == TaskKind.EXECUTE ? StepStatus.PENDING : StepStatus.COMPENSATING;
+    }
+
+    private static String label(ClaimedTask task) {
+        return task.kind() == TaskKind.EXECUTE ? "step" : "compensation";
     }
 
     private static Decision finish(Optional<CompletionHook> hook, Decision decision) {
@@ -394,7 +494,7 @@ public class StepProcessor {
     }
 
     private String describe(ClaimedTask task) {
-        return "workflow=" + task.workflowId() + " step=" + task.stepIndex() + " attempt=" + task.attempt()
-                + " task=" + task.id() + " worker=" + workerId;
+        return "workflow=" + task.workflowId() + " step=" + task.stepIndex() + " kind=" + task.kind()
+                + " attempt=" + task.attempt() + " task=" + task.id() + " worker=" + workerId;
     }
 }

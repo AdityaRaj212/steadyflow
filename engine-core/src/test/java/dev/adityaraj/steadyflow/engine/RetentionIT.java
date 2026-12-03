@@ -21,6 +21,7 @@ import dev.adityaraj.steadyflow.engine.api.StepDefinition;
 import dev.adityaraj.steadyflow.engine.api.StepResult;
 import dev.adityaraj.steadyflow.engine.api.WorkflowDefinition;
 import dev.adityaraj.steadyflow.engine.api.WorkflowRegistry;
+import dev.adityaraj.steadyflow.engine.api.WorkflowStatus;
 import dev.adityaraj.steadyflow.engine.internal.ClaimedTask;
 import dev.adityaraj.steadyflow.engine.internal.HistoryRepository;
 import dev.adityaraj.steadyflow.engine.retention.EngineRetention;
@@ -65,6 +66,10 @@ class RetentionIT {
                 new WorkflowDefinition("t", List.of(new StepDefinition("only",
                         c -> c.input().contains("fail") ? StepResult.fail("permanent") : StepResult.completed("{}"),
                         RETRY, Duration.ofSeconds(30)))),
+                new WorkflowDefinition("saga", List.of(
+                        new StepDefinition("book", c -> StepResult.completed("{}"), RETRY, Duration.ofSeconds(30))
+                                .withCompensation(c -> StepResult.completed(null), RETRY, Duration.ofSeconds(30)),
+                        new StepDefinition("charge", c -> StepResult.fail("declined"), RETRY, Duration.ofSeconds(30)))),
                 retention.definition(RETRY, Duration.ofSeconds(30))));
     }
 
@@ -131,6 +136,21 @@ class RetentionIT {
     }
 
     @Test
+    void aCompensatedRunIsDeletedAfterTheCompletedWindow() {
+        // ADR 0032: it is finished and can't be requeued, so it needs no more time than a completed run.
+        UUID compensatedLongAgo = compensated("saga-8d", "8 days");
+        UUID compensatedRecently = compensated("saga-1h", "1 hour");
+
+        HistoryRepository.Deleted deleted = new HistoryRepository(db.jdbc)
+                .deleteFinished(WINDOWS.completed(), WINDOWS.deadLettered(), 100);
+
+        assertThat(deleted).as("the run, its 2 steps, and its 3 attempts (book, charge, undo of book)")
+                .isEqualTo(new HistoryRepository.Deleted(1, 2, 3));
+        assertThat(runs()).containsExactly(compensatedRecently);
+        assertThat(count("engine.step_attempt", compensatedLongAgo)).isZero();
+    }
+
+    @Test
     void aRequeuedRunIsNoLongerFinishedAndIsKept() {
         UUID dead = finished("dead-31d", true, "31 days");
         assertThat(db.engine(registry).requeue(dead)).isEqualTo(WorkflowEngine.RequeueResult.REQUEUED);
@@ -187,6 +207,17 @@ class RetentionIT {
         ClaimedTask task = db.tasks.claim("w1", 1, Duration.ofMinutes(1)).getFirst();
         assertThat(task.workflowId()).isEqualTo(id);
         assertThat(db.processor(registry, "w1").process(task)).contains(fail ? Decision.DEAD_LETTERED : Decision.COMPLETED);
+        age(id, age);
+        return id;
+    }
+
+    private UUID compensated(String key, String age) {
+        UUID id = db.engine(registry).start("saga", key, "p", "{}").workflowId();
+        for (Decision expected : List.of(Decision.COMPLETED, Decision.COMPENSATING, Decision.COMPENSATED)) {
+            ClaimedTask task = db.tasks.claim("w1", 1, Duration.ofMinutes(1)).getFirst();
+            assertThat(db.processor(registry, "w1").process(task)).contains(expected);
+        }
+        assertThat(db.engine(registry).inspect(id).orElseThrow().status()).isEqualTo(WorkflowStatus.COMPENSATED);
         age(id, age);
         return id;
     }

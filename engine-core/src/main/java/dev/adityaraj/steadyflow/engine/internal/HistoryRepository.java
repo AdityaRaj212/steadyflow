@@ -19,7 +19,8 @@ public class HistoryRepository {
 
     /**
      * Deletes up to {@code limit} runs that finished longer ago than their window, with their steps and attempts,
-     * in one statement. {@code updated_at} is set by the statement that makes a run terminal, so it is the time
+     * in one statement. A compensated run is finished and can't be requeued, so it has the completed window
+     * (ADR 0032). {@code updated_at} is set by the statement that makes a run terminal, so it is the time
      * the run finished.
      *
      * <p>{@code FOR UPDATE SKIP LOCKED} makes this safe next to a requeue: a run being requeued is locked and
@@ -32,7 +33,7 @@ public class HistoryRepository {
         return jdbc.sql("""
                 WITH doomed AS (
                     SELECT id FROM engine.workflow_run
-                    WHERE  (status = 'COMPLETED'     AND updated_at < now() - make_interval(secs => :completed))
+                    WHERE  (status IN ('COMPLETED', 'COMPENSATED') AND updated_at < now() - make_interval(secs => :completed))
                        OR  (status = 'DEAD_LETTERED' AND updated_at < now() - make_interval(secs => :deadLettered))
                     LIMIT  :limit
                     FOR UPDATE SKIP LOCKED

@@ -29,6 +29,8 @@ public final class EngineMetrics {
     public static final String RETRIED = "steadyflow.tasks.retried";
     public static final String DEFERRED = "steadyflow.tasks.deferred";
     public static final String DEAD_LETTERED = "steadyflow.tasks.dead_lettered";
+    public static final String COMPENSATING = "steadyflow.tasks.compensating";
+    public static final String COMPENSATED = "steadyflow.tasks.compensated";
     public static final String LEASE_EXPIRED = "steadyflow.tasks.lease_expired";
     public static final String LEASE_LOST = "steadyflow.tasks.lease_lost";
     public static final String LATENESS = "steadyflow.timer.lateness";
@@ -93,6 +95,10 @@ public final class EngineMetrics {
                 .description("Steps deferred without counting an attempt").register(registry));
         decisions.put(Decision.DEAD_LETTERED, Counter.builder(DEAD_LETTERED)
                 .description("Steps dead-lettered").register(registry));
+        decisions.put(Decision.COMPENSATING, Counter.builder(COMPENSATING)
+                .description("Steps that failed permanently and started their workflow's compensation").register(registry));
+        decisions.put(Decision.COMPENSATED, Counter.builder(COMPENSATED)
+                .description("Compensations recorded as completed").register(registry));
         for (LeaseLostStage stage : LeaseLostStage.values()) {
             leaseLost.put(stage, Counter.builder(LEASE_LOST).tag("stage", stage.tag())
                     .description("Times this worker found its lease gone; its result, if any, was discarded")

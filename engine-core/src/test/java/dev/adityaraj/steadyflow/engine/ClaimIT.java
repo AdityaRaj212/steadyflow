@@ -12,8 +12,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import dev.adityaraj.steadyflow.engine.api.TaskKind;
 import dev.adityaraj.steadyflow.engine.internal.ClaimedTask;
-import dev.adityaraj.steadyflow.engine.internal.TaskKind;
 import dev.adityaraj.steadyflow.engine.testing.EngineTestDatabase;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;

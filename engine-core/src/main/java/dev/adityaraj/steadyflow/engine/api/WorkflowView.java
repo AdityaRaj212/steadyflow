@@ -24,7 +24,9 @@ public record WorkflowView(
             List<AttemptView> attempts) {
     }
 
+    /** @param kind whether this attempt ran the step or its compensation (ADR 0032); each kind numbers its own */
     public record AttemptView(
+            TaskKind kind,
             int attempt,
             String workerId,
             Optional<String> outcome,
