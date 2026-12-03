@@ -2,9 +2,9 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is done too: delayed steps, single and range replay, and the advanced k6 scenarios, whose numbers are under [Measured results](#measured-results) as well. M8 (Could items) is done too: tenant fairness (F-14), built and measured, and sagas (F-15), shown with an example workflow in the engine's tests. Encrypted signing secrets and self-service signup are future work, not scheduled.**
+**Status: complete. Every Must, Should and Could requirement is built except self-service signup, which is future work along with encrypted signing secrets. Phases 0 to 3 are done (milestones M0 to M8, see [Roadmap](#roadmap)). On the final code (commit 73123aa) the full chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12, plus the invariant checker's self-test) passed 3 of 3 consecutive runs, recorded by `chaos/run-suite.sh` in `chaos/results/20261203T143343Z/summary.md`. The load tests' numbers, measured on one laptop, are under [Measured results](#measured-results). This is a portfolio project: it is not production-ready, and the gaps are listed under [Security](#security) and in the requirements' non-goals.**
 
-What exists today:
+What it does:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
 - **Engine.** Workflows defined in Java as ordered steps, idempotent start, `SKIP LOCKED` claiming with leases and fencing tokens, fenced completion with completion hooks, and a worker runtime on virtual threads. Reliability (M3):
   - batched heartbeats, which also interrupt a step early once its lease is lost;
@@ -30,7 +30,7 @@ What exists today:
   - rate limits (ADR 0017), as token buckets: per tenant on ingest and, separately, on the rest of the tenant API, kept in PostgreSQL so they hold across API instances; and per client address on failed authentication, in memory, checked before any key is looked up. Limited requests get 429 with `Retry-After`. The operator can override a tenant's limits;
   - a maximum age for held deliveries: one held back by an open circuit or a full bulkhead for `delivery.max-age` (default 24h, counted from creation or the last requeue) is dead-lettered instead of deferred again, so it can be seen and requeued (ADR 0024);
   - 503, never an acknowledgement, while PostgreSQL is unavailable.
-- **Chaos suite (M5).** JUnit tests that start PostgreSQL, the test receiver, an API container and worker containers built from this checkout, inject a fault through Docker, and then run an invariant checker against the database and the receiver's records. It prints PASS or FAIL for each invariant in requirements section 4, plus the number of duplicate deliveries, which at-least-once delivery permits. Built so far:
+- **Chaos suite (M5).** JUnit tests that start PostgreSQL, the test receiver, an API container and worker containers built from this checkout, inject a fault through Docker, and then run an invariant checker against the database and the receiver's records. It prints PASS or FAIL for each invariant in requirements section 4, plus the number of duplicate deliveries, which at-least-once delivery permits. It covers:
   - the checker, with a test that breaks the database one way at a time and expects the matching invariant to fail;
   - S-1: a worker is killed with SIGKILL in the middle of deliveries, and the other worker takes its work over once the leases expire.
   - S-2: a worker is frozen with `docker pause` past its lease while holding deliveries. The other worker takes them over, and when the frozen worker wakes, none of its late results is recorded; it then goes on working normally.
@@ -56,7 +56,7 @@ What exists today:
 - **Sagas (M8, F-15, ADR 0007 and ADR 0032).** A step can declare an undo with `StepDefinition.withCompensation(...)`, with its own retry policy and timeout. When a step fails permanently (`Fail`, retries used up, or attempts used up without a result), the engine undoes the earlier completed steps that have an undo, newest first, one at a time, then marks the run `COMPENSATED`. The failed step isn't undone, and steps without an undo are skipped. If nothing before the failed step has an undo, the run is dead-lettered as before. Undos are ordinary tasks, with the same claim, lease, fencing token and retries as steps, and each one gets its own step's output and an idempotency key of its own. A failed undo dead-letters the run half undone, and requeue resumes undoing at that step. The webhook delivery workflow has no undo, so sagas are shown with a trip-booking workflow in the engine's tests (`SagaIT`).
 - **Load baseline (M6).** `loadtest/run.sh` runs the k6 baseline (`loadtest/baseline.js`) against its own throwaway copy of the Compose stack, measures delivery latency from database timestamps (`loadtest/results.sql`), and writes each run, with the median and spread, to `loadtest/results/`. `loadtest/watch.sh` shows a live view during a run. Results are under [Measured results](#measured-results).
 
-Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
+Of the scope below, only self-service signup (a Could item) isn't built; it is future work, with encrypted signing secrets (see [Roadmap](#roadmap)).
 
 Security controls and their known limitations are listed under [Security](#security).
 
@@ -66,7 +66,7 @@ Security controls and their known limitations are listed under [Security](#secur
 
 Build a workflow engine whose state lives in PostgreSQL, so that work survives process crashes, and use it to power a webhook delivery service that serves multiple tenants reliably. The project is also an exercise in designing, testing and documenting a failure-tolerant system, with each significant decision recorded in an ADR.
 
-## Planned scope
+## Scope
 
 ### Must
 
@@ -98,7 +98,7 @@ Build a workflow engine whose state lives in PostgreSQL, so that work survives p
 
 - Tenant fairness
 - Sagas
-- Self-service signup
+- Self-service signup (not built: future work)
 
 ## Non-goals
 
@@ -108,7 +108,7 @@ Build a workflow engine whose state lives in PostgreSQL, so that work survives p
 - Kafka
 - Kubernetes
 
-## Planned stack
+## Stack
 
 - Java 21
 - Spring Boot 4.x, Maven multi-module build
@@ -384,7 +384,7 @@ Known limitations:
 - [x] Phase 0: Requirements ([docs/requirements.md](docs/requirements.md))
 - [x] Phase 1: System design ([docs/design.md](docs/design.md))
 - [x] Phase 2: ADRs and plan ([docs/adr/](docs/adr/), [docs/plan.md](docs/plan.md))
-- [ ] Phase 3: Build, one milestone at a time
+- [x] Phase 3: Build, one milestone at a time
   - [x] M0: build skeleton and local stack
   - [x] M1: engine happy path
   - [x] M2: webhook path end to end
@@ -394,7 +394,7 @@ Known limitations:
   - [x] M6: retention and load baseline
   - [x] M7: Should items (delayed steps, replay, advanced load scenarios)
   - [x] M8: Could items (tenant fairness, sagas)
-  - [ ] Future work, not scheduled: encrypted signing secrets (AES-GCM) and self-service signup
+- [ ] Future work, not scheduled: encrypted signing secrets (AES-GCM) and self-service signup
 
 ## Documentation
 

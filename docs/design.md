@@ -261,7 +261,9 @@ A handler's result tells the engine what to do next:
 | Fail(error) | Permanent failure, such as an HTTP 400. | No more attempts: compensate (if the workflow has compensations) or dead-letter. |
 | Defer(until) | "Not now, and not a failure." Used when an endpoint's circuit is open. | Set `run_at` to `until`. The attempt is not counted and no attempt row is written. |
 
-An exception thrown by a handler counts as Retry, unless its type is marked non-retryable.
+An exception thrown by a handler counts as Retry. A handler that knows a failure is permanent returns Fail.
+
+> **Changed in Phase 3 (2026-12-03).** The first version said "unless its type is marked non-retryable". That marking was never built: every exception counts as Retry, and a permanent failure is returned as `Fail`, as `DeliveryStep` does for a refused destination or a disabled endpoint.
 
 > **Changed in Phase 3 (2026-12-03) ([ADR 0033](adr/0033-a-thrown-exception-is-an-attempt-without-a-result.md)).** The Retry an exception becomes carries no hook, so the engine counts it as an attempt *without a result*. If it ends the last attempt, the engine calls the handler's `onAttemptsExhaustedWithoutResult` in the transaction that dead-letters the run or starts compensating it, as it already did after a crash (S-11) or a timeout with no result (ADR 0023). Before this, a delivery whose last attempt threw stayed `PENDING` or `RETRYING` while its run was dead-lettered.
 

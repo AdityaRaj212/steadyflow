@@ -12,9 +12,6 @@ out/
 # docs
 docs/interview-questions.md
 
-# demos
-deploy/demo
-
 # Java
 *.class
 *.jar
