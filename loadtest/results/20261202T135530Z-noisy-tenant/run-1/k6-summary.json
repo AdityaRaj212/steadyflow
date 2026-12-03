@@ -1,0 +1,110 @@
+{
+  "config": {
+    "scenario": "noisy-tenant",
+    "rate": 200,
+    "tenants": 10,
+    "durations": {
+      "warmup": "30s",
+      "control": "2m",
+      "test": "2m",
+      "after": "2m"
+    },
+    "noisy_multiple": 10,
+    "idle_tenants": null,
+    "idle_rate": null,
+    "endpoints_per_tenant": 2
+  },
+  "streams": [
+    {
+      "name": "control_main",
+      "phase": "control",
+      "role": "main",
+      "rate": 200,
+      "tenants": 10,
+      "requests": 23914,
+      "failed_rate": 0,
+      "dropped_iterations": 87,
+      "ingest_ms": {
+        "p(99)": 448.56845,
+        "max": 1532.343,
+        "min": 1.091,
+        "med": 1.716,
+        "p(90)": 8.862900000000003,
+        "p(95)": 38.60684999999999
+      }
+    },
+    {
+      "name": "test_main",
+      "phase": "test",
+      "role": "main",
+      "rate": 200,
+      "tenants": 10,
+      "requests": 23958,
+      "failed_rate": 0,
+      "dropped_iterations": 43,
+      "ingest_ms": {
+        "med": 2.8994999999999997,
+        "p(90)": 18.7876,
+        "p(95)": 59.851749999999996,
+        "p(99)": 330.00283999999976,
+        "max": 923.451,
+        "min": 1.287
+      }
+    },
+    {
+      "name": "after_main",
+      "phase": "after",
+      "role": "main",
+      "rate": 200,
+      "tenants": 10,
+      "requests": 24000,
+      "failed_rate": 0,
+      "dropped_iterations": 0,
+      "ingest_ms": {
+        "p(95)": 6.282699999999985,
+        "p(99)": 13.58202,
+        "max": 64.546,
+        "min": 1.065,
+        "med": 1.752,
+        "p(90)": 4.702
+      }
+    },
+    {
+      "name": "test_noisy",
+      "phase": "test",
+      "role": "noisy",
+      "rate": 200,
+      "tenants": 1,
+      "requests": 23958,
+      "failed_rate": 0,
+      "dropped_iterations": 43,
+      "ingest_ms": {
+        "min": 1.274,
+        "med": 2.903,
+        "p(90)": 19.23070000000001,
+        "p(95)": 66.4458499999999,
+        "p(99)": 329.36346999999995,
+        "max": 1052.406
+      }
+    }
+  ],
+  "vus_max": 322,
+  "thresholds": {
+    "http_req_duration{scenario:test_noisy} max>=0": true,
+    "http_req_failed{scenario:test_noisy} rate==0": true,
+    "dropped_iterations{scenario:test_noisy} count==0": false,
+    "http_req_failed{scenario:control_main} rate==0": true,
+    "dropped_iterations{scenario:control_main} count==0": false,
+    "http_req_duration{scenario:after_main} p(99)<100": true,
+    "http_reqs{scenario:control_main} count>0": true,
+    "http_req_duration{scenario:test_main} p(99)<100": false,
+    "http_req_failed{scenario:test_main} rate==0": true,
+    "http_reqs{scenario:test_noisy} count>0": true,
+    "http_reqs{scenario:test_main} count>0": true,
+    "dropped_iterations{scenario:test_main} count==0": false,
+    "dropped_iterations{scenario:after_main} count==0": true,
+    "http_reqs{scenario:after_main} count>0": true,
+    "http_req_failed{scenario:after_main} rate==0": true,
+    "http_req_duration{scenario:control_main} p(99)<100": false
+  }
+}

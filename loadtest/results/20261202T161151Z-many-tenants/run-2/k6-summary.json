@@ -1,0 +1,110 @@
+{
+  "config": {
+    "scenario": "many-tenants",
+    "rate": 200,
+    "tenants": 10,
+    "durations": {
+      "warmup": "30s",
+      "control": "2m",
+      "test": "2m",
+      "after": "2m"
+    },
+    "noisy_multiple": null,
+    "idle_tenants": 990,
+    "idle_rate": 10,
+    "endpoints_per_tenant": 2
+  },
+  "streams": [
+    {
+      "name": "control_main",
+      "phase": "control",
+      "role": "main",
+      "rate": 200,
+      "tenants": 10,
+      "requests": 24000,
+      "failed_rate": 0,
+      "dropped_iterations": 0,
+      "ingest_ms": {
+        "p(95)": 5.140049999999999,
+        "p(99)": 11.934309999999993,
+        "max": 251.965,
+        "min": 1.031,
+        "med": 1.514,
+        "p(90)": 3.8791000000000007
+      }
+    },
+    {
+      "name": "test_main",
+      "phase": "test",
+      "role": "main",
+      "rate": 190,
+      "tenants": 10,
+      "requests": 22801,
+      "failed_rate": 0,
+      "dropped_iterations": 0,
+      "ingest_ms": {
+        "min": 1.12,
+        "med": 1.58,
+        "p(90)": 3.949,
+        "p(95)": 5.173,
+        "p(99)": 10.253,
+        "max": 71.586
+      }
+    },
+    {
+      "name": "after_main",
+      "phase": "after",
+      "role": "main",
+      "rate": 200,
+      "tenants": 10,
+      "requests": 24001,
+      "failed_rate": 0,
+      "dropped_iterations": 0,
+      "ingest_ms": {
+        "p(95)": 4.879,
+        "p(99)": 10.261,
+        "max": 66.19,
+        "min": 1.068,
+        "med": 1.574,
+        "p(90)": 3.786
+      }
+    },
+    {
+      "name": "test_idle",
+      "phase": "test",
+      "role": "idle",
+      "rate": 10,
+      "tenants": 990,
+      "requests": 1200,
+      "failed_rate": 0,
+      "dropped_iterations": 0,
+      "ingest_ms": {
+        "p(95)": 6.423549999999996,
+        "p(99)": 11.40682,
+        "max": 61.358,
+        "min": 1.431,
+        "med": 1.9035,
+        "p(90)": 4.949800000000001
+      }
+    }
+  ],
+  "vus_max": 150,
+  "thresholds": {
+    "dropped_iterations{scenario:after_main} count==0": true,
+    "dropped_iterations{scenario:control_main} count==0": true,
+    "http_req_duration{scenario:after_main} p(99)<100": true,
+    "http_reqs{scenario:test_main} count>0": true,
+    "http_req_duration{scenario:control_main} p(99)<100": true,
+    "http_req_failed{scenario:after_main} rate==0": true,
+    "http_req_duration{scenario:test_idle} max>=0": true,
+    "http_reqs{scenario:after_main} count>0": true,
+    "http_reqs{scenario:control_main} count>0": true,
+    "http_reqs{scenario:test_idle} count>0": true,
+    "http_req_failed{scenario:test_main} rate==0": true,
+    "http_req_failed{scenario:control_main} rate==0": true,
+    "dropped_iterations{scenario:test_main} count==0": true,
+    "http_req_failed{scenario:test_idle} rate==0": true,
+    "dropped_iterations{scenario:test_idle} count==0": true,
+    "http_req_duration{scenario:test_main} p(99)<100": true
+  }
+}

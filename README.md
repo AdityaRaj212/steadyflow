@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is done too: delayed steps, single and range replay, and the advanced k6 scenarios, whose numbers are under [Measured results](#measured-results) as well. M8 (Could items) is next.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is done too: delayed steps, single and range replay, and the advanced k6 scenarios, whose numbers are under [Measured results](#measured-results) as well. M8 (Could items) is in progress: tenant fairness (F-14) is built and measured, and sagas, encrypted signing secrets and self-service signup are next.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -40,7 +40,7 @@ What exists today:
   - S-12: both workers are killed for a minute while the API keeps accepting events and scheduled retries come due. Nothing runs meanwhile; when the workers return, every queued task runs.
   - `chaos/run-suite.sh`, which runs the whole suite several times in a row and writes each run's PASS/FAIL table and duplicate counts to `chaos/results/`.
 - **Metrics (M5, ADR 0026).** Micrometer meters, served by Actuator as JSON on the management port (8081), never on the API port:
-  - engine: tasks claimed, completed, retried, deferred and dead-lettered; claims that took over an expired lease (`lease_expired`); a worker finding its own lease gone (`lease_lost`, by stage); how overdue each task was when claimed (`timer.lateness`); and two gauges refreshed by query every 15 s, the oldest due task's age and the number of dead-lettered runs;
+  - engine: tasks claimed, completed, retried, deferred and dead-lettered; claims that took over an expired lease (`lease_expired`); a worker finding its own lease gone (`lease_lost`, by stage); how overdue each task was when claimed (`timer.lateness`); tasks per claim statement, by pass (`claim.size`, tag `pass`: `fair` or `fill`, M8); and two gauges refreshed by query every 15 s, the oldest due task's age and the number of dead-lettered runs;
   - webhook service: the duration of each outbound call, by outcome (`success`, `http_error`, `timeout`, `network_error`, `interrupted`); circuit transitions, by from and to state; and requests refused by each rate limit.
 
   Results are counted only once their transaction has committed. There are no per-tenant or per-endpoint tags, so the number of series stays fixed; the logs carry those IDs. Retention adds `steadyflow.retention.deleted`, rows deleted by table.
@@ -51,6 +51,7 @@ What exists today:
 
   It never deletes running work or anything inside its window. Each step execution deletes one batch of `retention.batch-size` rows (default 1000) in one short transaction, then defers itself while there is more. A delivery being requeued while the clean-up looks at it is kept.
 - **Delayed steps (M7, F-11, ADR 0006).** A step can declare a delay with `StepDefinition.withDelay(...)`. When it is scheduled, after the previous step completes or, for the first step, when the workflow starts, its task gets `run_at = now() + delay` by the database clock, in the same transaction. There is no separate timer store: a delayed step is claimed, leased, fenced and recovered like any other task, so it survives restarts and fires late, not never, if every worker is down. The delay applies once: a retry waits for its backoff, and a requeue runs at once. While workers are idle they poll at most every `worker.poll-interval-max` (default 2s), which bounds how late a timer fires; `steadyflow.timer.lateness` records how long each task had been due when it was claimed. The webhook delivery workflow has no delayed steps.
+- **Tenant fairness (M8, F-14, ADR 0031).** A worker's claim splits its free slots evenly between the partitions that have a due task (the tenant, for webhook deliveries), in rotation, then gives any slots left to the oldest due tasks. So a quiet tenant gets a share of the next claim whatever another tenant's backlog, and a lone busy tenant still gets every slot. It needs no extra table: a recursive query skips along the existing `(partition_key, run_at)` index, one entry per partition with a task, so tenants without tasks cost nothing. Within a tenant the order stays oldest first. Each worker keeps its own rotation cursor in memory, so fairness is per worker and per claim, not a quota. A full worker now waits for a free slot and claims at once, instead of backing off as if idle, which it did before M8 (ADR 0031, Context item 8).
 - **Load baseline (M6).** `loadtest/run.sh` runs the k6 baseline (`loadtest/baseline.js`) against its own throwaway copy of the Compose stack, measures delivery latency from database timestamps (`loadtest/results.sql`), and writes each run, with the median and spread, to `loadtest/results/`. `loadtest/watch.sh` shows a live view during a run. Results are under [Measured results](#measured-results).
 
 Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
@@ -272,7 +273,7 @@ The targets in the requirements are unchanged (see its change log).
 |---|---|---|---|---|
 | `slow-endpoint`, before ADR 0030 (`20261201T133207Z-slow-endpoint`) | 1 of the 20 endpoints hangs past the request timeout for 2 minutes | healthy endpoints' p95, test / control | 1.73 (1.33 to 2.17) | at most 1.2: missed |
 | `slow-endpoint`, with ADR 0030 (`20261201T171036Z-slow-endpoint`) | the same | the same | 0.98 (0.98 to 0.98) | at most 1.2: met |
-| `noisy-tenant`, 10× (`20261201T135337Z-noisy-tenant`) | 1 more tenant sends 10× a quiet tenant's rate for 2 minutes | quiet tenants' p95, test / control | 1.24 (1.09 to 15) | at most 2, once F-14 is built (not yet) |
+| `noisy-tenant`, 10× (`20261201T135337Z-noisy-tenant`) | 1 more tenant sends 10× a quiet tenant's rate for 2 minutes | quiet tenants' p95, test / control | 1.24 (1.09 to 15) | at most 2 (F-14 wasn't built yet) |
 | `noisy-tenant`, 25× (`20261201T165358Z-noisy-tenant`) | 25× for 30 s | the same | 59.5 (20.1 to 81.5) | the same |
 | `many-tenants` (`20261201T143603Z-many-tenants`) | 990 more tenants exist; idle ones send 10 of the 200 events/s, in turn | busy tenants' p95, test / control | 1.00 (1.00 to 1.01) | none set |
 
@@ -287,17 +288,47 @@ The targets in the requirements are unchanged (see its change log).
   - for deliveries to it created in the after phase, p95 rose from 117.9 s to 200.9 s.
 
   In both versions its circuit was still open when it began answering again, so those deliveries also waited for the next probe.
-- **The noisy tenant shows S-9 as designed.** Tenant fairness (F-14) isn't built, and claiming is oldest first. So quiet tenants wait behind the noisy tenant's backlog: nobody starves, but the wait can be long.
+- **The noisy tenant shows S-9 as designed.** These runs predate tenant fairness (F-14, measured [below](#tenant-fairness-f-14)), so claiming was oldest first. So quiet tenants wait behind the noisy tenant's backlog: nobody starves, but the wait can be long.
   - **At 10×,** the stack kept up in runs 1 and 3, with ratios of 1.09 and 1.24. Run 2 stalled: ingest took up to 5 s even in the control phase, and the quiet tenants' test p95 was 1.54 s. The stall began 41 s before PostgreSQL's next checkpoint, so the checkpoint doesn't explain it. Its cause isn't known, and the run is kept.
   - **At 25× for 30 s,** the quiet tenants' p95 was 5.92 s (4.78 to 8.32), against 102.1 ms in control. The backlog cleared 5 to 8.5 s after the burst ended.
   - **After the 25× burst,** the after phase's p50 was back to 50.5 ms at once. Its p95 was 2.42 s (1.05 to 4.91), because events in its first seconds were still queued behind the backlog.
   - **Run 3 of the 25× set stalled in its control phase,** at about 17:07:42 UTC, before any noisy traffic. For a few seconds the API couldn't get database connections, 29 requests got 503, and k6 dropped 1,117 iterations. That is why the control p95 spread reaches 237.3 ms. The cause isn't known.
 - **The 25× scenario with a 2-minute burst isn't reported.** It overloaded the test harness as well as the stack. k6 logged thousands of connection resets from Colima's port forwarding, and up to 52% of a phase's requests failed. The ratios then measured the harness as much as the stack. Its results are kept in `loadtest/results/20261201T141445Z-noisy-tenant/`.
-- **A thousand tenants made no difference at this rate.** Busy tenants' p95 was 99.7, 99.3 and 97.9 ms in the three phases, and idle tenants' p95 was 98.2 ms. That is expected for now: the claim query doesn't look at tenants. It matters once F-14 adds per-tenant claiming.
+- **A thousand tenants made no difference at this rate.** Busy tenants' p95 was 99.7, 99.3 and 97.9 ms in the three phases, and idle tenants' p95 was 98.2 ms. That was expected: the claim query didn't look at tenants. F-14's claim does, and it is measured [below](#tenant-fairness-f-14).
 - **Not measured:**
   - an outage longer than 2 minutes, where the herd ADR 0030 removes would have been larger;
-  - tenant fairness, which isn't built;
+  - tenant fairness, built in M8 and measured [below](#tenant-fairness-f-14);
   - any other machine.
+
+### Tenant fairness (F-14)
+
+`loadtest/run.sh`, run on 2026-12-02 on the same machine and stack. Code: commit 22c28a0 plus M8's uncommitted changes. Two versions of the claim were measured. The first, one task per partition per claim, with a full worker that backed off as if idle, missed the target and was replaced (ADR 0031, Context items 7 and 8). Each run also sampled the workers' claim sizes into `claims.csv`.
+
+| Scenario | Claim | Compared | Median (spread over 3 runs) | Target |
+|---|---|---|---|---|
+| `noisy-tenant`, 25× for 30 s | oldest first (M7, `20261201T165358Z-noisy-tenant`) | quiet tenants' p95, test / control | 59.5 (20.1 to 81.5) | at most 2 |
+| the same | one task per partition (`20261202T141734Z-noisy-tenant`) | the same | 83.4 (80.0 to 96.0) | missed |
+| the same | even split (`20261202T151130Z-noisy-tenant`) | the same | 1.40 (1.15 to 1.40) | met |
+| `noisy-tenant`, 10× for 2 minutes | oldest first (M7, `20261201T135337Z-noisy-tenant`) | the same | 1.24 (1.09 to 15) | at most 2 |
+| the same | one task per partition (`20261202T135530Z-noisy-tenant`) | the same | 3.55 (1.55 to 8.55) | missed |
+| the same | even split (`20261202T152749Z-noisy-tenant`) | the same | 1.07 (0.14 to 3.71) | met on the median, not in run 3 |
+| `many-tenants` | even split (`20261202T154847Z-many-tenants`) | busy tenants' p95, test / control | 1.04 (0.97 to 1.12) | none set |
+| the same | the same | busy tenants' p95, after / control | 5.49 (1.04 to 11.41) | none set |
+| the same | oldest first, 22c28a0 run the same evening (`20261202T161151Z-many-tenants`) | busy tenants' p95, after / control | 1.03 (0.99 to 1.03) | none set |
+| the same | even split, PostgreSQL logging slow statements (`20261202T164902Z-many-tenants-diagnostic`) | the same | 0.99 (0.86 to 1.00) | not a result: settings changed |
+
+**In every run,** every accepted event was delivered, and none was dead-lettered or left unfinished.
+
+**What the runs show:**
+
+- **Fairness separates the noisy tenant from the quiet ones.** In the 25× burst, the quiet tenants' p95 was 128.5 ms (106.0 to 131.3) and the noisy tenant's 2.17 s (2.10 to 2.70). With oldest first they waited about the same: 5.92 s and 6.09 s.
+- **The back-off fix raised throughput, and its effect can't be separated from fairness's.** During the burst the stack claimed up to 1,647 tasks/s (run 1's `claims.csv`), and the most due tasks in the queue were 1,205, 265 and 798, against 10,170, 7,561 and 5,726 with oldest first. Both changes are in the same runs, so the fall of the quiet tenants' ratio can't be split between them. The gap between quiet and noisy tenants within a run is fairness's alone.
+- **One task per partition per claim was worse than oldest first.** A worker that backed off while full claimed many slots at a time, and a quiet tenant got one of them while the noisy tenant got the rest. Each quiet tenant needed 40 tasks/s and was served at about 29 to 31 while backed up.
+- **At 10× the noisy tenant rarely builds a backlog, so stalls of the whole stack decide the ratio.** Run 1's control phase stalled (p95 798.3 ms), which gives its 0.14. Run 3 stalled in the test phase, with 2,854 due tasks and ingest p99 5.0 s. In that stall the quiet tenants' p95 was 344 ms and the noisy tenant's 15.6 s.
+- **A thousand tenants cost nothing measurable while they were in use,** in the control and test phases.
+- **Two `many-tenants` after phases stalled, and the cause isn't known.** In runs 1 and 2 the busy tenants' after-phase p95 was 500.1 and 1,047.7 ms, against 91.1 and 91.8 ms in control, and ingest p99 was 1.9 and 3.2 s. The same scenario on the M7 code that evening didn't stall in any of its 3 runs, nor did 3 runs of the fair claim with PostgreSQL logging statements over 200 ms. In those 3 runs no claim statement took over 200 ms and no lock wait was logged. The only stall was about 0.6 s, when 25 commits waited for the WAL flush at once. With 2 stalled runs of 6 on the fair claim, against 0 of 6 on the M7 code (M7's set and the A/B set), a regression isn't ruled out.
+- **The claim's cost at this load:** each worker sent about 20 fair-pass and 10 fill-pass statements a second. The fill pass averaged under one task, so most of its statements found nothing. Between stalls PostgreSQL used about 35 to 45% CPU, as in M7.
+- **Not measured:** more than 1,000 partitions with tasks, and fairness between workers.
 
 ### Running the load tests
 
@@ -360,13 +391,13 @@ Known limitations:
   - [x] M5: chaos suite and metrics
   - [x] M6: retention and load baseline
   - [x] M7: Should items (delayed steps, replay, advanced load scenarios)
-  - [ ] M8: Could items, see [docs/plan.md](docs/plan.md)
+  - [ ] M8: Could items, see [docs/plan.md](docs/plan.md) (tenant fairness done; sagas, encrypted signing secrets and self-service signup to go)
 
 ## Documentation
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0030 accepted)
+- [Architecture decision records](docs/adr/) (0002 to 0031 accepted)
 - [Build plan](docs/plan.md)
 - [Learning notes](docs/learning-notes.md)
 

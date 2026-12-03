@@ -643,6 +643,8 @@ stateDiagram-v2
 
 > **Measured in Phase 3 (2026-12-01), M7.** The k6 `noisy-tenant` scenario showed both halves of this. Every quiet tenant's event was delivered in every run. When one tenant sent 25× a quiet tenant's rate for 30 s, the quiet tenants' p95 rose from about 100 ms to 5.92 s (median of 3 runs), until the backlog cleared. The numbers are in the README under "Measured results".
 
+> **Changed in Phase 3 (2026-12-02), ADR 0031.** The `partition` table below was not built. The `LATERAL` test confirmed that `FOR UPDATE SKIP LOCKED` works inside `LATERAL`, but it also showed that idle tenants fill a least-recently-served window and that one task per partition caps a lone busy tenant. The claim instead finds the partitions with due work by skipping along the existing `(partition_key, run_at)` index, one entry per partition with a task, and splits each claim's free slots evenly between them in rotation. The slots left go to the oldest due tasks. Each worker keeps its rotation cursor in memory. A first version that took one task per partition per claim was measured and replaced, and a full worker no longer backs off as if idle. Measured with the 25× burst: quiet tenants' p95 1.40× control (median of 3 runs), against 59.5× with oldest first. The README has the runs, including two unexplained `many-tenants` stalls.
+
 **Recommendation for F-14: claim per partition, round-robin.** Keep a small `partition` table (one row per `partition_key`, added when a workflow starts) with a `last_served_at` column. The claim query visits partitions in least-recently-served order and takes at most a few due tasks from each:
 
 ```sql
@@ -892,6 +894,8 @@ Gauges that need a query (oldest due age, DLQ size) are refreshed by one periodi
 > - **Gauges are refreshed by each worker,** every `worker.gauge-refresh` (default 15s), and show NaN after a failed refresh. Every worker reports the same system-wide value, so aggregate with max.
 > - **Tags.** `delivery.duration` is tagged `outcome`: `success`, `http_error`, `timeout`, `network_error` or `interrupted`. `circuit.transitions` is tagged `from` and `to` with the state names. `ratelimit.rejected` is tagged `limit`: `ingest`, `management` or `auth_failure`. There are no tenant or endpoint tags.
 > - **Served on the management port, 8081, as JSON** (`/actuator/metrics/{name}`), apart from the API port. No Prometheus registry yet.
+>
+> **Added in Phase 3 (2026-12-02), M8 ([ADR 0031](adr/0031-fair-claim-by-rotating-over-partitions-with-due-work.md)).** `steadyflow.claim.size`, a distribution summary tagged `pass` (`fair` or `fill`), records how many tasks each claim statement took, zero included, so its count is the number of claim statements. The load runs sample it per worker into `claims.csv`.
 
 **Load-test latency is measured from the database, not the receiver.** "Ingest to first attempt" is `delivery_attempt.started_at − event.created_at`. Both are set by the database clock, so clock differences between the Mac host and the Docker VM can't skew it. A script in `loadtest` runs the queries after each run and writes the results next to the k6 output.
 

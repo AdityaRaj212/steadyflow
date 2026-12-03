@@ -1,0 +1,120 @@
+time,application,state,wait_event_type,wait_event,sessions
+16:49:39,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:49:47,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:49:54,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:50:01,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:50:09,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:50:16,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:50:23,PostgreSQL JDBC Driver,active,IO,WalSync,1
+16:50:23,PostgreSQL JDBC Driver,active,LWLock,WALWrite,3
+16:50:23,PostgreSQL JDBC Driver,idle,,,1
+16:50:23,PostgreSQL JDBC Driver,idle,Client,ClientRead,22
+16:50:23,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,3
+16:50:31,PostgreSQL JDBC Driver,active,,,1
+16:50:31,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:50:38,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:50:45,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:50:53,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:51:00,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:51:08,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:51:15,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:51:22,PostgreSQL JDBC Driver,idle,,,1
+16:51:22,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:51:30,PostgreSQL JDBC Driver,active,,,1
+16:51:30,PostgreSQL JDBC Driver,active,Client,ClientRead,3
+16:51:30,PostgreSQL JDBC Driver,active,LWLock,WALWrite,2
+16:51:30,PostgreSQL JDBC Driver,idle,,,1
+16:51:30,PostgreSQL JDBC Driver,idle,Client,ClientRead,23
+16:51:37,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:51:45,PostgreSQL JDBC Driver,active,Client,ClientRead,1
+16:51:45,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:51:52,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:51:59,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:52:07,PostgreSQL JDBC Driver,active,Client,ClientRead,1
+16:52:07,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:52:14,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:52:22,PostgreSQL JDBC Driver,active,Client,ClientRead,2
+16:52:22,PostgreSQL JDBC Driver,idle,,,1
+16:52:22,PostgreSQL JDBC Driver,idle,Client,ClientRead,20
+16:52:22,PostgreSQL JDBC Driver,idle in transaction,,,2
+16:52:22,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,5
+16:52:29,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:52:36,PostgreSQL JDBC Driver,active,Client,ClientRead,3
+16:52:36,PostgreSQL JDBC Driver,idle,,,1
+16:52:36,PostgreSQL JDBC Driver,idle,Client,ClientRead,20
+16:52:36,PostgreSQL JDBC Driver,idle in transaction,,,1
+16:52:36,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,5
+16:52:44,PostgreSQL JDBC Driver,idle,,,1
+16:52:44,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:52:51,PostgreSQL JDBC Driver,active,Client,ClientRead,1
+16:52:51,PostgreSQL JDBC Driver,active,IO,WalSync,1
+16:52:51,PostgreSQL JDBC Driver,active,LWLock,BufferContent,1
+16:52:51,PostgreSQL JDBC Driver,idle,Client,ClientRead,20
+16:52:51,PostgreSQL JDBC Driver,idle in transaction,,,1
+16:52:51,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,6
+16:52:58,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:53:06,PostgreSQL JDBC Driver,active,IO,WalSync,1
+16:53:06,PostgreSQL JDBC Driver,active,LWLock,WALWrite,4
+16:53:06,PostgreSQL JDBC Driver,idle,Client,ClientRead,20
+16:53:06,PostgreSQL JDBC Driver,idle in transaction,,,2
+16:53:06,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,3
+16:53:13,PostgreSQL JDBC Driver,active,Client,ClientRead,1
+16:53:13,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:53:20,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:53:28,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:53:35,PostgreSQL JDBC Driver,active,IO,WalSync,1
+16:53:35,PostgreSQL JDBC Driver,active,LWLock,WALWrite,1
+16:53:35,PostgreSQL JDBC Driver,idle,,,1
+16:53:35,PostgreSQL JDBC Driver,idle,Client,ClientRead,24
+16:53:35,PostgreSQL JDBC Driver,idle in transaction,,,1
+16:53:35,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,1
+16:53:35,PostgreSQL JDBC Driver,idle in transaction,LWLock,WALWrite,1
+16:53:43,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:53:43,PostgreSQL JDBC Driver,idle,IO,WalSync,1
+16:53:50,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:53:58,PostgreSQL JDBC Driver,active,,,1
+16:53:58,PostgreSQL JDBC Driver,active,Client,ClientRead,1
+16:53:58,PostgreSQL JDBC Driver,idle,,,1
+16:53:58,PostgreSQL JDBC Driver,idle,Client,ClientRead,20
+16:53:58,PostgreSQL JDBC Driver,idle in transaction,,,4
+16:53:58,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,3
+16:54:05,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:54:05,PostgreSQL JDBC Driver,idle in transaction,,,1
+16:54:12,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:54:20,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:54:27,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:54:35,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:54:42,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:54:49,PostgreSQL JDBC Driver,active,,,1
+16:54:49,PostgreSQL JDBC Driver,active,Client,ClientRead,2
+16:54:49,PostgreSQL JDBC Driver,idle,,,1
+16:54:49,PostgreSQL JDBC Driver,idle,Client,ClientRead,22
+16:54:49,PostgreSQL JDBC Driver,idle,IO,WalSync,1
+16:54:49,PostgreSQL JDBC Driver,idle,LWLock,WALWrite,1
+16:54:49,PostgreSQL JDBC Driver,idle in transaction,,,2
+16:54:57,PostgreSQL JDBC Driver,active,IO,WalSync,1
+16:54:57,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:55:04,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:55:12,PostgreSQL JDBC Driver,active,Client,ClientRead,1
+16:55:12,PostgreSQL JDBC Driver,active,IO,WalSync,1
+16:55:12,PostgreSQL JDBC Driver,active,LWLock,WALWrite,4
+16:55:12,PostgreSQL JDBC Driver,idle,,,2
+16:55:12,PostgreSQL JDBC Driver,idle,Client,ClientRead,20
+16:55:12,PostgreSQL JDBC Driver,idle in transaction,,,1
+16:55:12,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,1
+16:55:19,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:55:26,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:55:34,PostgreSQL JDBC Driver,active,,,3
+16:55:34,PostgreSQL JDBC Driver,active,LWLock,WALWrite,1
+16:55:34,PostgreSQL JDBC Driver,idle,,,1
+16:55:34,PostgreSQL JDBC Driver,idle,Client,ClientRead,25
+16:55:41,PostgreSQL JDBC Driver,idle,Client,ClientRead,29
+16:55:41,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,1
+16:55:49,PostgreSQL JDBC Driver,active,,,2
+16:55:49,PostgreSQL JDBC Driver,active,Client,ClientRead,1
+16:55:49,PostgreSQL JDBC Driver,idle,,,3
+16:55:49,PostgreSQL JDBC Driver,idle,Client,ClientRead,20
+16:55:49,PostgreSQL JDBC Driver,idle in transaction,,,1
+16:55:49,PostgreSQL JDBC Driver,idle in transaction,Client,ClientRead,3
+16:55:56,PostgreSQL JDBC Driver,idle,Client,ClientRead,30
+16:56:03,PostgreSQL JDBC Driver,idle,Client,ClientRead,30

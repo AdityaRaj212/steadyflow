@@ -18,7 +18,8 @@
 #   4. measure delivery latency in the database (results.sql or scenarios.sql)
 #   5. save the containers' logs, then remove the stack and its volume
 # While a run is going, every SAMPLE_EVERY seconds the queue (engine.task) and `docker stats` are sampled
-# into queue.csv and stats.csv. loadtest/watch.sh shows a live view in another terminal.
+# into queue.csv and stats.csv, and each worker's claim-size meter (steadyflow.claim.size, by pass: count is
+# claim statements so far, total is tasks claimed so far, max is the largest recent claim) into claims.csv. loadtest/watch.sh shows a live view in another terminal.
 #
 # Usage, from anywhere in the repository:
 #   loadtest/run.sh [scenario] [runs]     scenario defaults to baseline, so loadtest/run.sh 3 is the baseline
@@ -112,7 +113,7 @@ psql_load() {
 # The ratios each M7 scenario is about, on accepted -> first attempt p95: [group, phase, over group, over phase,
 # target]. The targets are the requirements' (section 3). The noisy-tenant one applies only once F-14 is built.
 case $scenario in
-  noisy-tenant) ratios='[["quiet", "test", "quiet", "control", "at most 2, once F-14 is built (not yet)"],
+  noisy-tenant) ratios='[["quiet", "test", "quiet", "control", "at most 2 (F-14, ADR 0031)"],
                          ["quiet", "after", "quiet", "control", ""], ["noisy", "test", "quiet", "control", ""]]' ;;
   slow-endpoint) ratios='[["healthy", "test", "healthy", "control", "at most 1.2"],
                           ["healthy", "after", "healthy", "control", ""]]' ;;
@@ -244,6 +245,7 @@ for run in $(seq 1 "$runs"); do
 
   echo "time,due,leased,backing_off,oldest_due_s" > "$dir/queue.csv"
   echo "time,container,cpu,memory" > "$dir/stats.csv"
+  echo "time,worker,pass,count,total,max" > "$dir/claims.csv"
   (
     while true; do
       now=$(date -u +%H:%M:%S)
@@ -255,6 +257,17 @@ for run in $(seq 1 "$runs"); do
           FROM engine.task" >> "$dir/queue.csv" 2> /dev/null || true
       docker stats --no-stream --format "$now,{{.Name}},{{.CPUPerc}},{{.MemUsage}}" \
         $(docker ps -q --filter "label=com.docker.compose.project=$project") >> "$dir/stats.csv" 2> /dev/null || true
+      for worker in $(docker ps --format '{{.Names}}' --filter "label=com.docker.compose.project=$project" \
+          --filter "label=com.docker.compose.service=worker"); do
+        for pass in fair fill; do
+          docker exec "$worker" curl -fsS "http://localhost:8081/actuator/metrics/steadyflow.claim.size?tag=pass:$pass" 2> /dev/null \
+            | jq -r --arg t "$now" --arg w "${worker#"$project"-}" --arg p "$pass" \
+                '[$t, $w, $p, (.measurements[] | select(.statistic == "COUNT") | .value),
+                  (.measurements[] | select(.statistic == "TOTAL") | .value),
+                  (.measurements[] | select(.statistic == "MAX") | .value)] | @csv' \
+            >> "$dir/claims.csv" 2> /dev/null || true
+        done
+      done
       sleep "$SAMPLE_EVERY"
     done
   ) &

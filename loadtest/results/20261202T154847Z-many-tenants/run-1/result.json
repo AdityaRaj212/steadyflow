@@ -1,0 +1,225 @@
+{
+  "k6_exit": 99,
+  "k6": {
+    "config": {
+      "scenario": "many-tenants",
+      "rate": 200,
+      "tenants": 10,
+      "durations": {
+        "warmup": "30s",
+        "control": "2m",
+        "test": "2m",
+        "after": "2m"
+      },
+      "noisy_multiple": null,
+      "idle_tenants": 990,
+      "idle_rate": 10,
+      "endpoints_per_tenant": 2
+    },
+    "streams": [
+      {
+        "name": "control_main",
+        "phase": "control",
+        "role": "main",
+        "rate": 200,
+        "tenants": 10,
+        "requests": 24001,
+        "failed_rate": 0,
+        "dropped_iterations": 0,
+        "ingest_ms": {
+          "p(95)": 5.595,
+          "p(99)": 14.826,
+          "max": 95.1,
+          "min": 1.095,
+          "med": 1.552,
+          "p(90)": 4.064
+        }
+      },
+      {
+        "name": "test_main",
+        "phase": "test",
+        "role": "main",
+        "rate": 190,
+        "tenants": 10,
+        "requests": 22783,
+        "failed_rate": 0,
+        "dropped_iterations": 18,
+        "ingest_ms": {
+          "min": 1.098,
+          "med": 1.69,
+          "p(90)": 5.0178,
+          "p(95)": 8.375899999999998,
+          "p(99)": 57.52545999999988,
+          "max": 551.855
+        }
+      },
+      {
+        "name": "after_main",
+        "phase": "after",
+        "role": "main",
+        "rate": 200,
+        "tenants": 10,
+        "requests": 23559,
+        "failed_rate": 0,
+        "dropped_iterations": 442,
+        "ingest_ms": {
+          "min": 1.115,
+          "med": 2.319,
+          "p(90)": 76.23020000000007,
+          "p(95)": 581.5514999999987,
+          "p(99)": 1887.9902399999992,
+          "max": 3860.594
+        }
+      },
+      {
+        "name": "test_idle",
+        "phase": "test",
+        "role": "idle",
+        "rate": 10,
+        "tenants": 990,
+        "requests": 1201,
+        "failed_rate": 0,
+        "dropped_iterations": 0,
+        "ingest_ms": {
+          "med": 2.053,
+          "p(90)": 5.575,
+          "p(95)": 9.844,
+          "p(99)": 81.663,
+          "max": 596.331,
+          "min": 1.422
+        }
+      }
+    ],
+    "vus_max": 398,
+    "thresholds": {
+      "dropped_iterations{scenario:control_main} count==0": true,
+      "dropped_iterations{scenario:after_main} count==0": false,
+      "http_reqs{scenario:after_main} count>0": true,
+      "http_reqs{scenario:test_main} count>0": true,
+      "dropped_iterations{scenario:test_main} count==0": false,
+      "http_reqs{scenario:control_main} count>0": true,
+      "http_req_duration{scenario:after_main} p(99)<100": false,
+      "http_reqs{scenario:test_idle} count>0": true,
+      "http_req_duration{scenario:control_main} p(99)<100": true,
+      "http_req_failed{scenario:after_main} rate==0": true,
+      "http_req_duration{scenario:test_idle} max>=0": true,
+      "http_req_failed{scenario:test_idle} rate==0": true,
+      "http_req_failed{scenario:control_main} rate==0": true,
+      "http_req_failed{scenario:test_main} rate==0": true,
+      "dropped_iterations{scenario:test_idle} count==0": true,
+      "http_req_duration{scenario:test_main} p(99)<100": true
+    }
+  },
+  "delivery": [
+    {
+      "phase": "control",
+      "group": "busy",
+      "events": 24001,
+      "events_span_s": 120.0,
+      "deliveries": 48002,
+      "delivered": 48002,
+      "dead_lettered": 0,
+      "unfinished": 0,
+      "never_attempted": 0,
+      "with_more_than_one_attempt": 0,
+      "attempts": 48002,
+      "tail_s": 0.1,
+      "first_attempt_ms": {
+        "p50": 40.7,
+        "p95": 91.1,
+        "p99": 106.0,
+        "max": 250.6
+      },
+      "delivered_ms": {
+        "p50": 46.7,
+        "p95": 102.4,
+        "p99": 132.7,
+        "max": 261.0
+      }
+    },
+    {
+      "phase": "test",
+      "group": "busy",
+      "events": 22783,
+      "events_span_s": 120.0,
+      "deliveries": 45566,
+      "delivered": 45566,
+      "dead_lettered": 0,
+      "unfinished": 0,
+      "never_attempted": 0,
+      "with_more_than_one_attempt": 0,
+      "attempts": 45566,
+      "tail_s": 0.1,
+      "first_attempt_ms": {
+        "p50": 46.2,
+        "p95": 102.3,
+        "p99": 165.5,
+        "max": 622.9
+      },
+      "delivered_ms": {
+        "p50": 51.0,
+        "p95": 109.6,
+        "p99": 195.3,
+        "max": 645.2
+      }
+    },
+    {
+      "phase": "test",
+      "group": "idle",
+      "events": 1201,
+      "events_span_s": 120.0,
+      "deliveries": 2402,
+      "delivered": 2402,
+      "dead_lettered": 0,
+      "unfinished": 0,
+      "never_attempted": 0,
+      "with_more_than_one_attempt": 0,
+      "attempts": 2402,
+      "tail_s": 0.0,
+      "first_attempt_ms": {
+        "p50": 45.0,
+        "p95": 101.4,
+        "p99": 144.9,
+        "max": 444.3
+      },
+      "delivered_ms": {
+        "p50": 49.5,
+        "p95": 108.5,
+        "p99": 179.9,
+        "max": 582.2
+      }
+    },
+    {
+      "phase": "after",
+      "group": "busy",
+      "events": 23559,
+      "events_span_s": 120.0,
+      "deliveries": 47118,
+      "delivered": 47118,
+      "dead_lettered": 0,
+      "unfinished": 0,
+      "never_attempted": 0,
+      "with_more_than_one_attempt": 0,
+      "attempts": 47118,
+      "tail_s": 0.0,
+      "first_attempt_ms": {
+        "p50": 52.3,
+        "p95": 500.1,
+        "p99": 922.3,
+        "max": 2155.2
+      },
+      "delivered_ms": {
+        "p50": 57.3,
+        "p95": 560.6,
+        "p99": 1070.9,
+        "max": 2199.9
+      }
+    }
+  ],
+  "drain_s": 1,
+  "drained": true,
+  "queue": {
+    "max_due": 388,
+    "max_oldest_due_s": 1
+  }
+}
