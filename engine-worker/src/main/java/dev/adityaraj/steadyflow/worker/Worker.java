@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.adityaraj.steadyflow.engine.EngineMetrics;
+import dev.adityaraj.steadyflow.engine.FairClaimer;
 import dev.adityaraj.steadyflow.engine.Lease;
 import dev.adityaraj.steadyflow.engine.StepProcessor;
 import dev.adityaraj.steadyflow.engine.api.EngineSettings;
@@ -25,10 +26,12 @@ import org.apache.commons.logging.LogFactory;
 /**
  * Polls for due tasks and runs each on its own virtual thread, bounded by {@code maxInFlight} permits
  * (ADR 0015). The claim asks only for as many tasks as there are free permits, so a worker never
- * leases work it cannot start.
+ * leases work it cannot start. The claim is fair across partitions (ADR 0031): the free slots split evenly between
+ * the partitions with due work, in rotation, then the slots left oldest first.
  *
  * <p>Idle back-off: after an empty claim the pause doubles from {@code pollIntervalMin} up to
- * {@code pollIntervalMax}, and resets as soon as a claim returns work. Database errors are logged and
+ * {@code pollIntervalMax}, and resets as soon as a claim returns work. A full worker doesn't back off: it
+ * waits for a permit and claims as soon as one is free. Database errors are logged and
  * treated like an empty claim, so an outage makes the worker back off rather than crash (S-7).
  *
  * <p>Heartbeats (ADR 0004): every lease/3, one statement extends the lease of every task in flight. A
@@ -45,6 +48,7 @@ public class Worker {
 
     private final String workerId;
     private final TaskRepository tasks;
+    private final FairClaimer claimer;
     private final StepProcessor processor;
     private final EngineSettings engineSettings;
     private final WorkerSettings settings;
@@ -61,6 +65,7 @@ public class Worker {
                   WorkerSettings settings, EngineMetrics metrics) {
         this.workerId = workerId;
         this.tasks = tasks;
+        this.claimer = new FairClaimer(tasks, workerId, metrics);
         this.processor = processor;
         this.engineSettings = engineSettings;
         this.settings = settings;
@@ -134,6 +139,11 @@ public class Worker {
     private void pollLoop() {
         Duration pause = settings.pollIntervalMin();
         while (running.get()) {
+            try {
+                awaitFreePermit();
+            } catch (InterruptedException e) {
+                return;
+            }
             int claimed = pollOnce();
             if (claimed > 0) {
                 pause = settings.pollIntervalMin();
@@ -148,6 +158,16 @@ public class Worker {
         }
     }
 
+    /**
+     * Blocks until at least one permit is free, without taking it. A full worker is busy, not idle: if it
+     * slept and doubled its pause like after an empty claim, it would leave slots unused for up to
+     * {@code pollIntervalMax} after its steps finished (ADR 0031). Interrupted by {@link #stop()}.
+     */
+    private void awaitFreePermit() throws InterruptedException {
+        permits.acquire();
+        permits.release();
+    }
+
     /** One claim of up to the free permits. Returns how many tasks were claimed. */
     int pollOnce() {
         int free = permits.availablePermits();
@@ -158,7 +178,7 @@ public class Worker {
         // Taken before the claim is sent, so the local expiry estimate is never later than the database's.
         long sentAt = System.nanoTime();
         try {
-            claimed = tasks.claim(workerId, free, engineSettings.leaseDuration());
+            claimed = claimer.claim(free, engineSettings.leaseDuration());
         } catch (RuntimeException e) {
             log.warn("claim failed, backing off: worker=" + workerId, e);
             return 0;

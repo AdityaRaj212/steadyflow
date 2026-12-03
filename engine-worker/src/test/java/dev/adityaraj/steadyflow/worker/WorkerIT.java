@@ -10,6 +10,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import dev.adityaraj.steadyflow.engine.Backoff;
 import dev.adityaraj.steadyflow.engine.Lease;
@@ -93,6 +94,45 @@ class WorkerIT {
         }
         assertThat(workersSeen).containsExactlyInAnyOrder("w1", "w2");
         assertThat(db.jdbc.sql("SELECT count(*) FROM engine.task").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void aFullWorkerClaimsAgainAsSoonAsAStepFinishesInsteadOfBackingOff() throws Exception {
+        // One permit and steps of 2 s. A worker that treated "no free permit" as an empty claim would back off
+        // while full (100, 200, 400 and 800 ms, then 1.6 s), and start the second step about 1.1 s after the
+        // first one ended.
+        Duration step = Duration.ofSeconds(2);
+        List<long[]> runs = new CopyOnWriteArrayList<>();
+        WorkflowRegistry registry = new WorkflowRegistry(List.of(new WorkflowDefinition("slow", List.of(
+                new StepDefinition("sleep", c -> {
+                    long started = System.nanoTime();
+                    try {
+                        Thread.sleep(step);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    runs.add(new long[] {started, System.nanoTime()});
+                    return StepResult.completed("{}");
+                }, EngineTestDatabase.SETTINGS.defaultRetryPolicy(), Duration.ofSeconds(10))))));
+        WorkflowEngine engine = db.engine(registry);
+        UUID[] ids = {
+                engine.start("slow", "a", "p", "{}").workflowId(),
+                engine.start("slow", "b", "p", "{}").workflowId()};
+        Worker worker = new Worker("w", db.tasks, db.processor(registry, "w"), EngineTestDatabase.SETTINGS,
+                new WorkerSettings(1, Duration.ofMillis(100), Duration.ofSeconds(5), Duration.ofSeconds(5),
+                        Duration.ofSeconds(5)),
+                EngineTestDatabase.metrics());
+        worker.start();
+        try {
+            awaitAllTerminal(engine, ids, Duration.ofSeconds(30));
+        } finally {
+            worker.stop();
+        }
+
+        assertThat(runs).hasSize(2);
+        long gap = runs.get(1)[0] - runs.get(0)[1];
+        assertThat(Duration.ofNanos(gap)).as("from the first step's end to the second's start")
+                .isLessThan(Duration.ofMillis(500));
     }
 
     @Test

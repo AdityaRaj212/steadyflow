@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit;
 import dev.adityaraj.steadyflow.engine.api.Decision;
 import dev.adityaraj.steadyflow.engine.internal.ClaimedTask;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.TimeGauge;
@@ -34,6 +35,19 @@ public final class EngineMetrics {
     public static final String OLDEST_DUE_AGE = "steadyflow.queue.oldest_due_age";
     public static final String DLQ_SIZE = "steadyflow.dlq.size";
     public static final String RETENTION_DELETED = "steadyflow.retention.deleted";
+    public static final String CLAIM_SIZE = "steadyflow.claim.size";
+
+    /** The two statements of a fair claim (ADR 0031): the {@code pass} tag of {@link #CLAIM_SIZE}. */
+    public enum ClaimPass {
+        /** An even share of the free slots for each partition with due work. */
+        FAIR,
+        /** The slots the fair pass left, oldest first. */
+        FILL;
+
+        String tag() {
+            return name().toLowerCase();
+        }
+    }
 
     /** Where a worker found out that its lease was gone: the {@code stage} tag of {@link #LEASE_LOST}. */
     public enum LeaseLostStage {
@@ -57,6 +71,7 @@ public final class EngineMetrics {
     private final Timer lateness;
     private final Map<Decision, Counter> decisions = new EnumMap<>(Decision.class);
     private final Map<LeaseLostStage, Counter> leaseLost = new EnumMap<>(LeaseLostStage.class);
+    private final Map<ClaimPass, DistributionSummary> claimSizes = new EnumMap<>(ClaimPass.class);
     // NaN until the first refresh, and again after a failed one, so a stale value is never shown as current.
     private volatile double oldestDueSeconds = Double.NaN;
     private volatile double deadLettered = Double.NaN;
@@ -83,6 +98,11 @@ public final class EngineMetrics {
                     .description("Times this worker found its lease gone; its result, if any, was discarded")
                     .register(registry));
         }
+        for (ClaimPass pass : ClaimPass.values()) {
+            claimSizes.put(pass, DistributionSummary.builder(CLAIM_SIZE).tag("pass", pass.tag())
+                    .description("Tasks claimed per claim statement, by pass: the count is the number of statements")
+                    .register(registry));
+        }
         TimeGauge.builder(OLDEST_DUE_AGE, this, TimeUnit.SECONDS, m -> m.oldestDueSeconds)
                 .description("How long the most overdue unclaimed task has been due; NaN if unknown")
                 .register(registry);
@@ -98,6 +118,11 @@ public final class EngineMetrics {
         if (task.tookOverLease()) {
             leaseExpired.increment();
         }
+    }
+
+    /** One pass of a claim returned {@code tasks} tasks, possibly none. Called after its statement committed. */
+    public void claimPass(ClaimPass pass, int tasks) {
+        claimSizes.get(pass).record(tasks);
     }
 
     /** A step's result was recorded. Called after its transaction committed. */
