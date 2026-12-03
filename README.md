@@ -9,6 +9,7 @@ What exists today:
 - **Engine.** Workflows defined in Java as ordered steps, idempotent start, `SKIP LOCKED` claiming with leases and fencing tokens, fenced completion with completion hooks, and a worker runtime on virtual threads. Reliability (M3):
   - batched heartbeats, which also interrupt a step early once its lease is lost;
   - a per-step execution timeout, after which the handler gets a short grace to report its own result (ADR 0023);
+  - a callback that tells the handler when the engine gives up without a result from it, whether its workers crashed, its last attempt timed out, or it threw (ADR 0023, ADR 0033). So a delivery is dead-lettered along with its run;
   - retries with capped exponential backoff and full jitter;
   - Defer, which runs a step later without counting an attempt;
   - a dead-letter queue with requeue;
@@ -399,7 +400,7 @@ Known limitations:
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0032 accepted)
+- [Architecture decision records](docs/adr/) (0002 to 0033 accepted)
 - [Build plan](docs/plan.md)
 - [Learning notes](docs/learning-notes.md)
 

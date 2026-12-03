@@ -187,6 +187,34 @@ class SagaIT {
     }
 
     @Test
+    void aStepThatThrowsOnItsLastAttemptStartsCompensationAndCallsTheNoResultCallback() {
+        // ADR 0033: an exception is an attempt without a result, so the handler is told the engine gave up.
+        StepHandler charge = new StepHandler() {
+            @Override
+            public StepResult execute(StepContext context) {
+                calls.add("charge-card");
+                throw new IllegalStateException("payment database unavailable");
+            }
+
+            @Override
+            public void onAttemptsExhaustedWithoutResult(StepContext context) {
+                calls.add("charge-exhausted");
+            }
+        };
+        WorkflowRegistry registry = trip(charge, cancel("hotel"));
+        UUID id = db.engine(registry).start("trip", "k", "p", "{}").workflowId();
+
+        assertThat(drain(db.processor(registry, "w1"))).containsExactly(
+                Decision.COMPLETED, Decision.COMPLETED, Decision.COMPLETED,
+                Decision.RETRY_SCHEDULED, Decision.RETRY_SCHEDULED, Decision.COMPENSATING,
+                Decision.COMPENSATED, Decision.COMPENSATED);
+
+        assertThat(calls).endsWith("charge-card", "charge-exhausted", "cancel-hotel", "cancel-flight");
+        assertThat(calls.stream().filter("charge-exhausted"::equals)).hasSize(1);
+        assertThat(db.engine(registry).inspect(id).orElseThrow().status()).isEqualTo(WorkflowStatus.COMPENSATED);
+    }
+
+    @Test
     void aFailureWithNothingToUndoIsDeadLetteredAsBefore() {
         StepHandler fail = c -> StepResult.fail("permanent");
         CompensationHandler neverCalled = c -> {

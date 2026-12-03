@@ -263,6 +263,8 @@ A handler's result tells the engine what to do next:
 
 An exception thrown by a handler counts as Retry, unless its type is marked non-retryable.
 
+> **Changed in Phase 3 (2026-12-03) ([ADR 0033](adr/0033-a-thrown-exception-is-an-attempt-without-a-result.md)).** The Retry an exception becomes carries no hook, so the engine counts it as an attempt *without a result*. If it ends the last attempt, the engine calls the handler's `onAttemptsExhaustedWithoutResult` in the transaction that dead-letters the run or starts compensating it, as it already did after a crash (S-11) or a timeout with no result (ADR 0023). Before this, a delivery whose last attempt threw stayed `PENDING` or `RETRYING` while its run was dead-lettered.
+
 A handler can also attach a **completion hook**: a callback that the engine runs inside its own result-recording transaction, and that is told what the engine decided (completed, retry scheduled, or dead-lettered). This is how the webhook service updates its own tables atomically with the engine's state change without the engine knowing about those tables. It is also how a step makes its own database writes exactly once: they commit if and only if the step's result commits.
 
 The engine gives each step a stable **idempotency key** derived from workflow ID and step index. It is the same on every retry, so a step that calls an external system can pass it along and let that system drop repeats.
@@ -905,7 +907,7 @@ Gauges that need a query (oldest due age, DLQ size) are refreshed by one periodi
 > - **Tags.** `delivery.duration` is tagged `outcome`: `success`, `http_error`, `timeout`, `network_error` or `interrupted`. `circuit.transitions` is tagged `from` and `to` with the state names. `ratelimit.rejected` is tagged `limit`: `ingest`, `management` or `auth_failure`. There are no tenant or endpoint tags.
 > - **Served on the management port, 8081, as JSON** (`/actuator/metrics/{name}`), apart from the API port. No Prometheus registry yet.
 >
-> **Added in Phase 3 (2026-12-02), M8 ([ADR 0031](adr/0031-fair-claim-by-rotating-over-partitions-with-due-work.md)).** `steadyflow.claim.size`, a distribution summary tagged `pass` (`fair` or `fill`), records how many tasks each claim statement took, zero included, so its count is the number of claim statements. The load runs sample it per worker into `claims.csv`.
+> **Added in Phase 3 (2026-12-02), M8 ([ADR 0031](adr/0031-fair-claim-split-between-partitions-with-due-work-then-oldest-first.md)).** `steadyflow.claim.size`, a distribution summary tagged `pass` (`fair` or `fill`), records how many tasks each claim statement took, zero included, so its count is the number of claim statements. The load runs sample it per worker into `claims.csv`.
 
 > **Added in Phase 3 (2026-12-03), M8 ([ADR 0032](adr/0032-saga-compensations-declared-recorded-and-resumed.md)).** `steadyflow.tasks.compensating` counts steps that failed permanently and started their run's compensation, and `steadyflow.tasks.compensated` counts compensations that completed. A compensation's retry counts as `retried`, and its permanent failure as `dead_lettered`.
 

@@ -79,7 +79,8 @@ public class RangeReplayStep implements StepHandler {
         try {
             batch = transaction.execute(status -> replayBatch(id, context.workflowId()));
         } catch (RuntimeException e) {
-            // Thrown, it would become a Retry with no hook, and the job would stay RUNNING after the engine gave up.
+            // Thrown, it would still end FAILED once the engine gave up, through the no-result callback (ADR 0033).
+            // Caught, the warning carries the replay's ID, and the hook marks the job FAILED in the same way.
             log.warn("range replay batch failed: rangeReplay=" + id + " workflow=" + context.workflowId()
                     + " attempt=" + context.attempt(), e);
             return StepResult.retry(e.getClass().getName() + ": " + e.getMessage())

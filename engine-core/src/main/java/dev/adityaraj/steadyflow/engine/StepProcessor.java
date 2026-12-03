@@ -79,7 +79,11 @@ public class StepProcessor {
 
     /** How waiting for the handler ended. */
     private sealed interface Outcome {
-        /** {@code fromHandler} is false for a timeout the handler gave no result for (ADR 0023). */
+        /**
+         * {@code fromHandler} is false when the handler returned nothing: it threw (ADR 0033), or it timed out and
+         * gave no result within the grace (ADR 0023). Its hooks then never run, so on the last attempt the engine
+         * calls its no-result callback instead.
+         */
         record Finished(StepResult result, boolean fromHandler) implements Outcome {
         }
 
@@ -244,7 +248,7 @@ public class StepProcessor {
         }
         if (result.isDone()) {
             // A result that arrived together with a stop signal still counts: it is recorded, fenced as usual.
-            return new Outcome.Finished(resultOf(result, work, task), true);
+            return resultOf(result, work, task);
         }
         handlerThread.interrupt();
         return new Outcome.Stopped(lease.stopSignal().join());
@@ -276,15 +280,18 @@ public class StepProcessor {
         };
     }
 
-    private StepResult resultOf(CompletableFuture<StepResult> result, Work work, ClaimedTask task) {
+    private Outcome.Finished resultOf(CompletableFuture<StepResult> result, Work work, ClaimedTask task) {
         try {
             StepResult value = result.join();
-            return value != null ? value : StepResult.fail("handler for '" + work.name() + "' returned null");
+            // A null is the handler's own (wrong) answer, so it is recorded as a Fail, not as "no result".
+            return new Outcome.Finished(
+                    value != null ? value : StepResult.fail("handler for '" + work.name() + "' returned null"), true);
         } catch (CompletionException e) {
-            // Any exception counts as a transient failure (design.md section 5.1).
+            // Any exception counts as a transient failure (design.md section 5.1). It carries no hook, so it is an
+            // attempt without a result (ADR 0033): if it was the last one, the no-result callback tells the caller.
             Throwable cause = e.getCause();
             log.warn(label(task) + " threw: " + describe(task), cause);
-            return StepResult.retry(cause.getClass().getName() + ": " + cause.getMessage());
+            return new Outcome.Finished(StepResult.retry(cause.getClass().getName() + ": " + cause.getMessage()), false);
         }
     }
 
@@ -340,7 +347,8 @@ public class StepProcessor {
                 if (task.attemptsUsed() >= work.retryPolicy().maxAttempts()) {
                     Decision decision = permanentFailure(task, definition, "RETRY", retry.error() + " (attempts exhausted)", retry.hook());
                     if (!finished.fromHandler()) {
-                        // The last attempt timed out with no result, so none of the handler's hooks ran (ADR 0023).
+                        // The last attempt threw or timed out with no result, so none of the handler's hooks ran
+                        // (ADR 0023, ADR 0033).
                         work.onAttemptsExhaustedWithoutResult().run();
                     }
                     yield decision;

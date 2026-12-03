@@ -5,11 +5,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import javax.sql.DataSource;
 
 import dev.adityaraj.steadyflow.chaos.receiver.TestReceiver;
 import dev.adityaraj.steadyflow.webhook.testing.WebhookTestApp;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import tools.jackson.databind.JsonNode;
 
 /** End to end inside one JVM: ingest, a worker delivers, the receiver verifies, the delivery log records it. */
@@ -82,6 +84,30 @@ class DeliveryIT {
         assertThat(app.get("/v1/deliveries/" + deliveryId + "/attempts", key).json()).hasSize(3);
         assertThat(app.get("/v1/deliveries?status=DEAD_LETTERED", key).json().valueStream()
                 .map(d -> d.get("id").asString()).toList()).containsExactly(deliveryId);
+    }
+
+    @Test
+    void aStepThatThrowsOnEveryAttemptDeadLettersTheDeliveryAlongWithItsRun() {
+        // ADR 0033. A URL that URI.create rejects makes the real step throw before any request, on every attempt.
+        // The API never stores such a URL, so it is written straight into the row.
+        String key = app.newTenant("deliver-throws");
+        UUID endpointId = app.newReceiverEndpoint(key, "throws-" + UUID.randomUUID(), List.of("*"));
+        JdbcClient jdbc = JdbcClient.create(app.context.getBean(DataSource.class));
+        jdbc.sql("UPDATE webhook.endpoint SET url = 'http://not a host/in' WHERE id = :id").param("id", endpointId).update();
+
+        String eventId = app.postEvent(key, "t-1", "a.b", "{}").json().get("event_id").asString();
+        UUID deliveryId = UUID.fromString(app.get("/v1/events/" + eventId + "/deliveries", key).json()
+                .get(0).get("id").asString());
+        String runStatus = "SELECT r.status FROM engine.workflow_run r JOIN webhook.delivery d ON d.workflow_id = r.id"
+                + " WHERE d.id = :id";
+        WebhookTestApp.await("the engine run to be dead-lettered", WAIT, () -> "DEAD_LETTERED".equals(
+                jdbc.sql(runStatus).param("id", deliveryId).query(String.class).single()));
+
+        // The no-result callback commits in the transaction that dead-letters the run, so no waiting here.
+        assertThat(app.get("/v1/deliveries/" + deliveryId, key).json().get("status").asString())
+                .as("the delivery agrees with its engine run").isEqualTo("DEAD_LETTERED");
+        assertThat(app.get("/v1/deliveries/" + deliveryId + "/attempts", key).json())
+                .as("it threw before any request, so no attempt row").isEmpty();
     }
 
     @Test

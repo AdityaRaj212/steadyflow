@@ -13,6 +13,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import dev.adityaraj.steadyflow.engine.api.Decision;
 import dev.adityaraj.steadyflow.engine.api.EngineSettings;
@@ -182,6 +183,72 @@ class ReliabilityIT {
         assertThat(hookWrites()).as("the caller can still mark its own record dead-lettered").containsExactly("EXHAUSTED");
         assertThat(db.engine(registry).inspect(id).orElseThrow().status()).isEqualTo(WorkflowStatus.DEAD_LETTERED);
         assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void aLastAttemptThatThrowsCallsTheNoResultCallbackInTheDeadLetterTransaction() {
+        // ADR 0033: an exception is an attempt without a result, so the caller is told when the engine gives up.
+        RetryPolicy twice = new RetryPolicy(Duration.ofSeconds(1), Duration.ofSeconds(1), 2);
+        WorkflowRegistry registry = new WorkflowRegistry(List.of(new WorkflowDefinition("t", List.of(
+                new StepDefinition("only", throwing(c -> { }), twice, Duration.ofSeconds(30))))));
+        UUID id = db.engine(registry).start("t", "k", "p", "{}").workflowId();
+        StepProcessor processor = db.processor(registry, "w1");
+
+        assertThat(processor.process(claimOne("w1"))).contains(Decision.RETRY_SCHEDULED);
+        assertThat(hookWrites()).as("attempts remain, so the caller isn't told yet").isEmpty();
+        db.jdbc.sql("UPDATE engine.task SET run_at = now()").update();
+        assertThat(processor.process(claimOne("w1"))).contains(Decision.DEAD_LETTERED);
+
+        assertThat(hookWrites()).containsExactly("EXHAUSTED");
+        WorkflowView view = db.engine(registry).inspect(id).orElseThrow();
+        assertThat(view.status()).isEqualTo(WorkflowStatus.DEAD_LETTERED);
+        assertThat(view.steps().getFirst().lastError()).hasValueSatisfying(e -> assertThat(e)
+                .contains("IllegalStateException").contains("boom 2").contains("exhausted"));
+    }
+
+    @Test
+    void aThrowOnAnEarlierAttemptDoesNotCallTheCallbackWhenTheLastOneReturns() {
+        RetryPolicy twice = new RetryPolicy(Duration.ofSeconds(1), Duration.ofSeconds(1), 2);
+        StepHandler handler = new StepHandler() {
+            @Override
+            public StepResult execute(StepContext context) {
+                if (context.attempt() == 1) {
+                    throw new IllegalStateException("boom");
+                }
+                return StepResult.retry("HTTP 503").withHook(d -> hookWrite(context, d.name()));
+            }
+
+            @Override
+            public void onAttemptsExhaustedWithoutResult(StepContext context) {
+                hookWrite(context, "EXHAUSTED");
+            }
+        };
+        WorkflowRegistry registry = new WorkflowRegistry(List.of(new WorkflowDefinition("t", List.of(
+                new StepDefinition("only", handler, twice, Duration.ofSeconds(30))))));
+        db.engine(registry).start("t", "k", "p", "{}");
+        StepProcessor processor = db.processor(registry, "w1");
+
+        assertThat(processor.process(claimOne("w1"))).contains(Decision.RETRY_SCHEDULED);
+        db.jdbc.sql("UPDATE engine.task SET run_at = now()").update();
+        assertThat(processor.process(claimOne("w1"))).contains(Decision.DEAD_LETTERED);
+
+        assertThat(hookWrites()).as("the last attempt's own hook, not the no-result callback").containsExactly("DEAD_LETTERED");
+    }
+
+    @Test
+    void aLostLeaseWhileRecordingAThrownLastAttemptRollsBackTheCallback() {
+        RetryPolicy once = new RetryPolicy(Duration.ofSeconds(1), Duration.ofSeconds(1), 1);
+        // Another worker takes the task over while this attempt runs, so this worker's result is fenced off.
+        WorkflowRegistry registry = new WorkflowRegistry(List.of(new WorkflowDefinition("t", List.of(new StepDefinition(
+                "only", throwing(c -> db.jdbc.sql("UPDATE engine.task SET lease_token = lease_token + 1").update()),
+                once, Duration.ofSeconds(30))))));
+        UUID id = db.engine(registry).start("t", "k", "p", "{}").workflowId();
+
+        assertThat(db.processor(registry, "w1").process(claimOne("w1"))).isEmpty();
+
+        assertThat(hookWrites()).as("the callback ran in the fenced transaction, which rolled back").isEmpty();
+        assertThat(db.engine(registry).inspect(id).orElseThrow().status()).isEqualTo(WorkflowStatus.RUNNING);
+        assertThat(db.jdbc.sql("SELECT count(*) FROM engine.task").query(Long.class).single()).isEqualTo(1);
     }
 
     @Test
@@ -405,6 +472,22 @@ class ReliabilityIT {
                 }
                 finished.countDown();
                 return StepResult.retry("late").withHook(d -> hookWrite(context, "LATE_" + d.name()));
+            }
+
+            @Override
+            public void onAttemptsExhaustedWithoutResult(StepContext context) {
+                hookWrite(context, "EXHAUSTED");
+            }
+        };
+    }
+
+    /** Runs {@code before}, then throws on every attempt; its no-result callback records EXHAUSTED. */
+    private static StepHandler throwing(Consumer<StepContext> before) {
+        return new StepHandler() {
+            @Override
+            public StepResult execute(StepContext context) {
+                before.accept(context);
+                throw new IllegalStateException("boom " + context.attempt());
             }
 
             @Override

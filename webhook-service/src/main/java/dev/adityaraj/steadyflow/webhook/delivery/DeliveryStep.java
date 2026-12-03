@@ -202,8 +202,9 @@ public class DeliveryStep implements StepHandler {
     }
 
     /**
-     * The engine dead-lettered without a result: every attempt's worker died or lost its lease (S-11), or the
-     * last attempt timed out without returning within the interrupt grace (ADR 0023).
+     * The engine dead-lettered without a result: every attempt's worker died or lost its lease (S-11), the last
+     * attempt timed out without returning within the interrupt grace (ADR 0023), or it threw, for example on a
+     * database error while loading the delivery (ADR 0033).
      */
     @Override
     public void onAttemptsExhaustedWithoutResult(StepContext context) {
