@@ -1,0 +1,22 @@
+# Demo timings for deploy/demo/m3.sh: short enough to watch each M3 behaviour happen in seconds.
+# Not for real use. Apply with the script, or by hand from deploy/:
+#   docker compose -f docker-compose.yml -f demo/m3.override.yml up -d --wait
+# Undo with a plain "docker compose up -d --wait", which recreates the workers with application.yaml's values.
+#
+# The values are chosen to relate to each other:
+#   lease 9s            heartbeats every 3s (lease/3); a crashed worker's task comes back about 9s later
+#   step timeout 15s    longer than the lease, so a hanging step shows heartbeats keeping it alive first
+#   HTTP timeout 30s    longer than the step timeout, so a hanging receiver hits the engine's timeout
+#   3 attempts, 1s..4s  dead-letters after 3 failures, with backoff ceilings of 1s and 2s between them
+#   grace 5s            shorter than the step timeout, so a hanging step is still running at shutdown
+services:
+  worker:
+    environment:
+      STEADYFLOW_ENGINE_LEASEDURATION: 9s
+      STEADYFLOW_ENGINE_STEPEXECUTIONTIMEOUT: 15s
+      STEADYFLOW_ENGINE_RETRY_BASE: 1s
+      STEADYFLOW_ENGINE_RETRY_CAP: 4s
+      STEADYFLOW_ENGINE_RETRY_MAXATTEMPTS: 3
+      STEADYFLOW_HTTP_REQUESTTIMEOUT: 30s
+      STEADYFLOW_WORKER_SHUTDOWNGRACE: 5s
+      STEADYFLOW_WORKER_RELEASETIMEOUT: 5s
