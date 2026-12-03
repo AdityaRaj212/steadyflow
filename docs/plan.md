@@ -222,8 +222,15 @@ Maven 3.9.16 is the latest 3.9.x release. 3.10.0 is newer, but the long-establis
 
 1. Tenant fairness (F-14, ADR 0013), starting with the `LATERAL` locking test.
 2. Sagas (F-15, ADR 0007), shown with an example workflow in engine tests.
-3. Encrypting signing secrets with AES-GCM (ADR 0011).
-4. Self-service signup (F-24). Needs its own design and ADR first: password hashing (a new dependency), sessions and email verification.
+
+> **Changed in Phase 3 (2026-12-03).** Made sagas the last M8 item. The other two items moved to [Future work](#future-work), unscheduled.
+
+### Future work
+
+Not scheduled. Each starts only when the owner approves it.
+
+- Encrypting signing secrets with AES-GCM (ADR 0011).
+- Self-service signup (F-24). Needs its own design and ADR first: password hashing (a new dependency), sessions and email verification.
 
 ## Requirement coverage
 
@@ -237,7 +244,8 @@ Maven 3.9.16 is the latest 3.9.x release. 3.10.0 is newer, but the long-establis
 | M5 | F-9 | S-1, S-2, S-5 to S-8, S-12 |
 | M6 | F-10, F-13-i, F-23 | none |
 | M7 | F-11, F-12, F-13-ii | S-9 (measured) |
-| M8 | F-14, F-15, F-24 | S-9 (fairness) |
+| M8 | F-14, F-15 | S-9 (fairness) |
+| Future work | F-24 | none |
 
 ## Timeline
 

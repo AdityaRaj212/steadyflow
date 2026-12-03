@@ -146,6 +146,7 @@ erDiagram
         bigint id PK
         uuid workflow_id
         int step_index
+        text kind "EXECUTE or COMPENSATE (V5, ADR 0032)"
         int attempt
         text worker_id
         text outcome
@@ -443,6 +444,15 @@ The failed step k itself is not compensated, because it didn't complete (invaria
 **Options considered.** Choreography (each service listens for events and undoes its own work; there is no central coordinator, which is the opposite of what an engine provides); compensating in parallel (faster, but loses the reverse-order guarantee); also compensating the failed step (impossible to define in general, so it is left to the handler's own idempotency).
 
 The webhook service has no natural saga. Sagas are shown with an example workflow in the engine's tests, using fake services, which is enough to demonstrate and defend the mechanism.
+
+> **Built in Phase 3 (2026-12-03), M8 ([ADR 0032](adr/0032-saga-compensations-declared-recorded-and-resumed.md)).** As recommended above, with these details settled by ADR 0032:
+> - **Declaring.** `StepDefinition.withCompensation(handler, retryPolicy, executionTimeout)`. A `CompensationHandler` gets a `CompensationContext` with the outputs of steps 0 to its own step inclusive, so it can read what to undo, and the key `workflowId:stepIndex:compensate`, which differs from the step's own key.
+> - **Starting.** All three kinds of permanent failure start compensation in the transaction that records the failure: `Fail`, running out of retries, and running out of attempts without a result. The engine looks for the nearest earlier step with a compensation. Without one, the run is dead-lettered as before.
+> - **Recording.** `step_attempt` has a `kind` column (migration V5), part of its unique key, so a compensation's attempts are numbered from 1 apart from the step's. Step rows go `COMPENSATING`, then `COMPENSATED` or `COMPENSATION_FAILED`.
+> - **Resuming.** Requeue reads the current step's status. `COMPENSATION_FAILED` resumes compensating at that step with a fresh budget; anything else retries the step as before.
+> - **Telling callers.** Hooks and counters get two new decisions, `COMPENSATING` and `COMPENSATED`.
+> - **Retention.** `COMPENSATED` runs are deleted after the completed window.
+> - **Tests.** `SagaIT` uses a trip booking: reserve a flight and a hotel (each with an undo), send an email (no undo), then a charge that fails. It covers newest-first order, the failed step not being undone, retries under the compensation's own policy, a failed compensation followed by requeue, a lost lease during a compensation, and 60 sagas under 8 concurrent claimers. `WorkerIT` runs sagas with real workers, and `StepAttemptKindMigrationIT` applies V5 to existing rows.
 
 ## 6. Webhook service
 
@@ -848,7 +858,7 @@ After every chaos scenario, the invariant checker in the `chaos` module checks t
 > - **INV-2:** no step has two completed attempts, and every completed step has exactly one. No delivery has two 2xx attempts. Every delivery's status agrees with its workflow's. No attempt's result was recorded after a newer claim of the same step had started (added in slice 2, below). A late write that got past the fence would break one of these.
 > - **INV-3:** the receiver never got more requests for a delivery than the delivery log has attempt rows, and every DELIVERED delivery was accepted by the receiver at least once.
 > - **INV-4:** duplicates are counted from the receiver's records and reported; they never fail a run.
-> - **INV-5:** not applicable, because the delivery workflow has no compensation.
+> - **INV-5:** not applicable, because the delivery workflow has no compensation. Since M8 the engine's own tests check it: `SagaIT` runs 60 sagas with 8 concurrent claimers and requires that each one undoes exactly its completed steps that have a compensation, newest first (D5).
 > - **SIG** (not in the requirements): every request the receiver got had a valid signature.
 >
 > The checker is tested too: after a healthy run, `InvariantCheckerChaosIT` breaks the database one way at a time and expects the matching invariant to fail.
@@ -896,6 +906,8 @@ Gauges that need a query (oldest due age, DLQ size) are refreshed by one periodi
 > - **Served on the management port, 8081, as JSON** (`/actuator/metrics/{name}`), apart from the API port. No Prometheus registry yet.
 >
 > **Added in Phase 3 (2026-12-02), M8 ([ADR 0031](adr/0031-fair-claim-by-rotating-over-partitions-with-due-work.md)).** `steadyflow.claim.size`, a distribution summary tagged `pass` (`fair` or `fill`), records how many tasks each claim statement took, zero included, so its count is the number of claim statements. The load runs sample it per worker into `claims.csv`.
+
+> **Added in Phase 3 (2026-12-03), M8 ([ADR 0032](adr/0032-saga-compensations-declared-recorded-and-resumed.md)).** `steadyflow.tasks.compensating` counts steps that failed permanently and started their run's compensation, and `steadyflow.tasks.compensated` counts compensations that completed. A compensation's retry counts as `retried`, and its permanent failure as `dead_lettered`.
 
 **Load-test latency is measured from the database, not the receiver.** "Ingest to first attempt" is `delivery_attempt.started_at − event.created_at`. Both are set by the database clock, so clock differences between the Mac host and the Docker VM can't skew it. A script in `loadtest` runs the queries after each run and writes the results next to the k6 output.
 

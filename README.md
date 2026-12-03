@@ -2,7 +2,7 @@
 
 Durable workflow engine with a multi-tenant webhook delivery service (Java 21, Spring Boot, PostgreSQL).
 
-**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is done too: delayed steps, single and range replay, and the advanced k6 scenarios, whose numbers are under [Measured results](#measured-results) as well. M8 (Could items) is in progress: tenant fairness (F-14) is built and measured, and sagas, encrypted signing secrets and self-service signup are next.**
+**Status: building (Phase 3). Milestones M0 (skeleton and local stack), M1 (engine happy path), M2 (webhook path end to end), M3 (engine reliability), M4 (protection and security), M5 (chaos suite and metrics) and M6 (retention and load baseline) are done, which completes every Must requirement. The chaos suite (S-1, S-2, S-5, S-6, S-7, S-8 and S-12) passed three consecutive runs recorded by `chaos/run-suite.sh`, and the k6 baseline ran three times; its numbers are under [Measured results](#measured-results). M7 (Should items) is done too: delayed steps, single and range replay, and the advanced k6 scenarios, whose numbers are under [Measured results](#measured-results) as well. M8 (Could items) is done too: tenant fairness (F-14), built and measured, and sagas (F-15), shown with an example workflow in the engine's tests. Encrypted signing secrets and self-service signup are future work, not scheduled.**
 
 What exists today:
 - **Build and deployment.** The Maven multi-module build. One application image that runs as an API or a worker process. A Docker Compose stack with health checks and a test receiver.
@@ -40,7 +40,7 @@ What exists today:
   - S-12: both workers are killed for a minute while the API keeps accepting events and scheduled retries come due. Nothing runs meanwhile; when the workers return, every queued task runs.
   - `chaos/run-suite.sh`, which runs the whole suite several times in a row and writes each run's PASS/FAIL table and duplicate counts to `chaos/results/`.
 - **Metrics (M5, ADR 0026).** Micrometer meters, served by Actuator as JSON on the management port (8081), never on the API port:
-  - engine: tasks claimed, completed, retried, deferred and dead-lettered; claims that took over an expired lease (`lease_expired`); a worker finding its own lease gone (`lease_lost`, by stage); how overdue each task was when claimed (`timer.lateness`); tasks per claim statement, by pass (`claim.size`, tag `pass`: `fair` or `fill`, M8); and two gauges refreshed by query every 15 s, the oldest due task's age and the number of dead-lettered runs;
+  - engine: tasks claimed, completed, retried, deferred and dead-lettered; steps that started a saga's compensation and compensations completed (`compensating`, `compensated`, M8); claims that took over an expired lease (`lease_expired`); a worker finding its own lease gone (`lease_lost`, by stage); how overdue each task was when claimed (`timer.lateness`); tasks per claim statement, by pass (`claim.size`, tag `pass`: `fair` or `fill`, M8); and two gauges refreshed by query every 15 s, the oldest due task's age and the number of dead-lettered runs;
   - webhook service: the duration of each outbound call, by outcome (`success`, `http_error`, `timeout`, `network_error`, `interrupted`); circuit transitions, by from and to state; and requests refused by each rate limit.
 
   Results are counted only once their transaction has committed. There are no per-tenant or per-endpoint tags, so the number of series stays fixed; the logs carry those IDs. Retention adds `steadyflow.retention.deleted`, rows deleted by table.
@@ -52,6 +52,7 @@ What exists today:
   It never deletes running work or anything inside its window. Each step execution deletes one batch of `retention.batch-size` rows (default 1000) in one short transaction, then defers itself while there is more. A delivery being requeued while the clean-up looks at it is kept.
 - **Delayed steps (M7, F-11, ADR 0006).** A step can declare a delay with `StepDefinition.withDelay(...)`. When it is scheduled, after the previous step completes or, for the first step, when the workflow starts, its task gets `run_at = now() + delay` by the database clock, in the same transaction. There is no separate timer store: a delayed step is claimed, leased, fenced and recovered like any other task, so it survives restarts and fires late, not never, if every worker is down. The delay applies once: a retry waits for its backoff, and a requeue runs at once. While workers are idle they poll at most every `worker.poll-interval-max` (default 2s), which bounds how late a timer fires; `steadyflow.timer.lateness` records how long each task had been due when it was claimed. The webhook delivery workflow has no delayed steps.
 - **Tenant fairness (M8, F-14, ADR 0031).** A worker's claim splits its free slots evenly between the partitions that have a due task (the tenant, for webhook deliveries), in rotation, then gives any slots left to the oldest due tasks. So a quiet tenant gets a share of the next claim whatever another tenant's backlog, and a lone busy tenant still gets every slot. It needs no extra table: a recursive query skips along the existing `(partition_key, run_at)` index, one entry per partition with a task, so tenants without tasks cost nothing. Within a tenant the order stays oldest first. Each worker keeps its own rotation cursor in memory, so fairness is per worker and per claim, not a quota. A full worker now waits for a free slot and claims at once, instead of backing off as if idle, which it did before M8 (ADR 0031, Context item 8).
+- **Sagas (M8, F-15, ADR 0007 and ADR 0032).** A step can declare an undo with `StepDefinition.withCompensation(...)`, with its own retry policy and timeout. When a step fails permanently (`Fail`, retries used up, or attempts used up without a result), the engine undoes the earlier completed steps that have an undo, newest first, one at a time, then marks the run `COMPENSATED`. The failed step isn't undone, and steps without an undo are skipped. If nothing before the failed step has an undo, the run is dead-lettered as before. Undos are ordinary tasks, with the same claim, lease, fencing token and retries as steps, and each one gets its own step's output and an idempotency key of its own. A failed undo dead-letters the run half undone, and requeue resumes undoing at that step. The webhook delivery workflow has no undo, so sagas are shown with a trip-booking workflow in the engine's tests (`SagaIT`).
 - **Load baseline (M6).** `loadtest/run.sh` runs the k6 baseline (`loadtest/baseline.js`) against its own throwaway copy of the Compose stack, measures delivery latency from database timestamps (`loadtest/results.sql`), and writes each run, with the median and spread, to `loadtest/results/`. `loadtest/watch.sh` shows a live view during a run. Results are under [Measured results](#measured-results).
 
 Everything else under "Planned scope" is still to be built. This README is updated as features are built and measured.
@@ -391,13 +392,14 @@ Known limitations:
   - [x] M5: chaos suite and metrics
   - [x] M6: retention and load baseline
   - [x] M7: Should items (delayed steps, replay, advanced load scenarios)
-  - [ ] M8: Could items, see [docs/plan.md](docs/plan.md) (tenant fairness done; sagas, encrypted signing secrets and self-service signup to go)
+  - [x] M8: Could items (tenant fairness, sagas)
+  - [ ] Future work, not scheduled: encrypted signing secrets (AES-GCM) and self-service signup
 
 ## Documentation
 
 - [Requirements](docs/requirements.md)
 - [System design](docs/design.md)
-- [Architecture decision records](docs/adr/) (0002 to 0031 accepted)
+- [Architecture decision records](docs/adr/) (0002 to 0032 accepted)
 - [Build plan](docs/plan.md)
 - [Learning notes](docs/learning-notes.md)
 
